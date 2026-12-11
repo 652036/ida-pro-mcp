@@ -1261,5 +1261,187 @@ class QueryAnalysisAndCompositeTests(unittest.TestCase):
             self.assertEqual(comp["string_usage"], {"abc": ["fn_1000", "fn_2000"]})
 
 
+class SyncWatchdogTests(unittest.TestCase):
+    def test_sync_wrapper_leaves_sys_getprofile_unset(self):
+        with _mocked_ida_env():
+            sync = importlib.import_module("ida_pro_mcp.ida_mcp.sync")
+            observed = {}
+
+            def work():
+                observed["profile"] = sys.getprofile()
+                observed["deadline"] = sync.get_tool_deadline()
+                return 42
+
+            result = sync.sync_wrapper(work)
+            self.assertEqual(result, 42)
+            self.assertIsNone(observed["profile"])
+            self.assertIsNotNone(observed["deadline"])
+            self.assertIsNone(sync.get_tool_deadline())
+
+    def test_sync_wrapper_cancel_event_triggers_cancelled_error(self):
+        with _mocked_ida_env() as stubs:
+            cancelled = {"flag": False, "set_count": 0, "clr_count": 0}
+
+            def _set_cancelled():
+                cancelled["flag"] = True
+                cancelled["set_count"] += 1
+
+            def _clr_cancelled():
+                cancelled["flag"] = False
+                cancelled["clr_count"] += 1
+
+            stubs["ida_kernwin"].set_cancelled = _set_cancelled
+            stubs["ida_kernwin"].clr_cancelled = _clr_cancelled
+            stubs["ida_kernwin"].user_cancelled = lambda: cancelled["flag"]
+
+            sync = importlib.import_module("ida_pro_mcp.ida_mcp.sync")
+            cancel_event = threading.Event()
+            started = threading.Event()
+
+            def trigger():
+                started.wait(timeout=2.0)
+                cancel_event.set()
+
+            t = threading.Thread(target=trigger, daemon=True)
+            t.start()
+
+            def spin():
+                started.set()
+                acc = 0
+                while True:
+                    acc += 1
+                    if acc > 50_000_000:
+                        return acc
+
+            with self.assertRaises(sync.CancelledError):
+                sync.sync_wrapper(spin, timeout_override=10.0, cancel_event=cancel_event)
+            t.join(timeout=2.0)
+
+            self.assertGreaterEqual(cancelled["set_count"], 1)
+            self.assertFalse(cancelled["flag"])
+            self.assertGreaterEqual(cancelled["clr_count"], 2)
+            self.assertIsNone(sync.get_tool_deadline())
+
+    def test_sync_wrapper_honors_5s_grace_period_for_partial_result(self):
+        import time
+
+        with _mocked_ida_env() as stubs:
+            cancelled = {"flag": False, "set_count": 0}
+
+            def _set_cancelled():
+                cancelled["flag"] = True
+                cancelled["set_count"] += 1
+
+            def _clr_cancelled():
+                cancelled["flag"] = False
+
+            stubs["ida_kernwin"].set_cancelled = _set_cancelled
+            stubs["ida_kernwin"].clr_cancelled = _clr_cancelled
+            stubs["ida_kernwin"].user_cancelled = lambda: cancelled["flag"]
+
+            sync = importlib.import_module("ida_pro_mcp.ida_mcp.sync")
+            self.assertEqual(sync._TIMEOUT_GRACE_SEC, 5.0)
+
+            def cooperative_work():
+                while not stubs["ida_kernwin"].user_cancelled():
+                    time.sleep(0.005)
+                # Return partial results during the 5.0s grace window.
+                time.sleep(0.05)
+                return {"partial": True}
+
+            res = sync.sync_wrapper(cooperative_work, timeout_override=0.05)
+            self.assertEqual(res, {"partial": True})
+            self.assertEqual(cancelled["set_count"], 1)
+            self.assertFalse(cancelled["flag"])
+            self.assertIsNone(sync.get_tool_deadline())
+
+    def test_sync_wrapper_raises_idasync_error_after_grace_window(self):
+        import time
+
+        with _mocked_ida_env() as stubs:
+            cancelled = {"flag": False, "set_count": 0}
+
+            def _set_cancelled():
+                cancelled["flag"] = True
+                cancelled["set_count"] += 1
+
+            def _clr_cancelled():
+                cancelled["flag"] = False
+
+            stubs["ida_kernwin"].set_cancelled = _set_cancelled
+            stubs["ida_kernwin"].clr_cancelled = _clr_cancelled
+            stubs["ida_kernwin"].user_cancelled = lambda: cancelled["flag"]
+
+            sync = importlib.import_module("ida_pro_mcp.ida_mcp.sync")
+            orig_grace = sync._TIMEOUT_GRACE_SEC
+            sync._TIMEOUT_GRACE_SEC = 0.08
+            try:
+                def uncooperative_spin():
+                    acc = 0
+                    while True:
+                        acc += 1
+                        if acc > 50_000_000:
+                            return acc
+
+                t0 = time.monotonic()
+                with self.assertRaisesRegex(sync.IDASyncError, "Tool timed out after"):
+                    sync.sync_wrapper(uncooperative_spin, timeout_override=0.04)
+                elapsed = time.monotonic() - t0
+            finally:
+                sync._TIMEOUT_GRACE_SEC = orig_grace
+
+            self.assertEqual(cancelled["set_count"], 1)
+            self.assertGreaterEqual(elapsed, 0.10)
+            self.assertFalse(cancelled["flag"])
+            self.assertIsNone(sync.get_tool_deadline())
+
+    def test_sync_wrapper_never_leaks_async_exception_to_subsequent_calls(self):
+        with _mocked_ida_env() as stubs:
+            stubs["ida_kernwin"].set_cancelled = lambda: None
+            stubs["ida_kernwin"].clr_cancelled = lambda: None
+            sync = importlib.import_module("ida_pro_mcp.ida_mcp.sync")
+
+            # 1. Trigger cancellation
+            cancel_event = threading.Event()
+            started = threading.Event()
+            t = threading.Thread(
+                target=lambda: (started.wait(timeout=2.0), cancel_event.set()),
+                daemon=True,
+            )
+            t.start()
+            with self.assertRaises(sync.CancelledError):
+                def spin_cancel():
+                    started.set()
+                    x = 0
+                    while True:
+                        x += 1
+                sync.sync_wrapper(spin_cancel, timeout_override=10.0, cancel_event=cancel_event)
+            t.join(timeout=2.0)
+
+            # 2. Trigger timeout past grace window
+            orig_grace = sync._TIMEOUT_GRACE_SEC
+            sync._TIMEOUT_GRACE_SEC = 0.05
+            try:
+                with self.assertRaises(sync.IDASyncError):
+                    def spin_timeout():
+                        x = 0
+                        while True:
+                            x += 1
+                    sync.sync_wrapper(spin_timeout, timeout_override=0.03)
+            finally:
+                sync._TIMEOUT_GRACE_SEC = orig_grace
+
+            # 3. Subsequent calls must run cleanly without any leaked async exception
+            for i in range(10):
+                def clean_work(val=i):
+                    self.assertIsNone(sys.getprofile())
+                    total = 0
+                    for j in range(10_000):
+                        total += j
+                    return total + val
+
+                self.assertEqual(sync.sync_wrapper(clean_work, timeout_override=5.0), 49_995_000 + i)
+
+
 if __name__ == "__main__":
     unittest.main()

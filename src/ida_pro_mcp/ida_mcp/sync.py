@@ -1,8 +1,8 @@
+import ctypes
 import logging
 import queue
 import functools
 import os
-import sys
 import threading
 import time
 import idaapi
@@ -38,12 +38,40 @@ class CancelledError(RequestCancelledError):
     pass
 
 
+class _WatchdogInterrupt(BaseException):
+    """Internal base exception injected by the watchdog to preempt ff()."""
+
+
+class _CancelInterrupt(_WatchdogInterrupt):
+    """Internal exception injected when cancel_event fires."""
+
+
+class _TimeoutInterrupt(_WatchdogInterrupt):
+    """Internal exception injected after the timeout grace period expires."""
+
+
 logger = logging.getLogger(__name__)
 _TOOL_TIMEOUT_ENV = "IDA_MCP_TOOL_TIMEOUT_SEC"
 _DEFAULT_TOOL_TIMEOUT_SEC = 60.0
+_TIMEOUT_GRACE_SEC = 5.0
+_CANCEL_POLL_INTERVAL_SEC = 0.01
 # Waiters allow a bit more than the tool's own timeout, so a tool that times
 # out reports its own error rather than a generic busy one.
 _PUMP_WAIT_SLACK_SEC = 30.0
+
+
+def _set_async_exc(tid: int, exc_type: type[BaseException] | None) -> int:
+    """Set or clear a pending asynchronous exception on thread `tid`."""
+    res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(tid),
+        ctypes.py_object(exc_type) if exc_type is not None else ctypes.c_void_p(0),
+    )
+    if res > 1:
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(tid),
+            ctypes.c_void_p(0),
+        )
+    return res
 
 
 # Thread-local: while a synchronized tool body is running, holds the monotonic
@@ -198,51 +226,112 @@ def sync_wrapper(
             # not when the request was queued (avoids stale deadlines)
             deadline = time.monotonic() + timeout if timeout > 0 else None
 
-            # Native cancellation: clear any stale flag and schedule a
-            # set_cancelled() at the deadline. Many IDA SDK calls
-            # (ida_search.find_*, ida_bytes.find_bytes/bin_search,
-            # ida_hexrays.decompile*, ida_strlist.build_strlist,
+            # Native cancellation: clear any stale flag before starting.
+            # Many IDA SDK calls (ida_search.find_*, ida_bytes.find_bytes/
+            # bin_search, ida_hexrays.decompile*, ida_strlist.build_strlist,
             # ida_auto.auto_wait) poll user_cancelled() and bail with
             # BADADDR / MERR_CANCELED within one poll cycle, freeing the
             # main thread instead of running to natural completion.
-            # set_cancelled() is THREAD_SAFE so firing it from a Timer
-            # thread is safe.
+            # set_cancelled() is THREAD_SAFE so firing it from a background
+            # watchdog thread is safe.
             ida_kernwin.clr_cancelled()
-            cancel_fired_at: list[float | None] = [None]
-            native_timer: threading.Timer | None = None
-            if deadline is not None:
-                def _fire_native_cancel():
-                    cancel_fired_at[0] = time.monotonic()
-                    ida_kernwin.set_cancelled()
-                native_timer = threading.Timer(timeout, _fire_native_cancel)
-                native_timer.daemon = True
-                native_timer.start()
-
-            def profilefunc(frame, event, arg):
-                # Check request-level cancellation first (higher priority)
-                if cancel_event is not None and cancel_event.is_set():
-                    raise CancelledError("Request was cancelled")
-                # If native cancel just fired, give the tool a short grace
-                # period to format a partial response rather than racing the
-                # IDASyncError. Beyond that we still raise to bound the
-                # response time.
-                fired_at = cancel_fired_at[0]
-                if fired_at is not None and time.monotonic() < fired_at + 5.0:
-                    return
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise IDASyncError(f"Tool timed out after {timeout:.2f}s")
-
             # Expose the deadline so tool bodies can self-monitor and
-            # return partial results gracefully (independent of the Timer).
+            # return partial results gracefully.
             _deadline_state.deadline = deadline
-            old_profile = sys.getprofile()
-            sys.setprofile(profilefunc)
+
+            if cancel_event is not None and cancel_event.is_set():
+                try:
+                    ida_kernwin.set_cancelled()
+                    raise CancelledError("Request was cancelled")
+                finally:
+                    ida_kernwin.clr_cancelled()
+                    _deadline_state.deadline = None
+
+            main_tid = threading.get_ident()
+            completion_lock = threading.Lock()
+            done_event = threading.Event()
+            finished = False
+
+            def _inject(exc_type: type[BaseException]) -> None:
+                with completion_lock:
+                    if finished:
+                        return
+                    _set_async_exc(main_tid, exc_type)
+
+            def _wait_until(target_time: float | None) -> str:
+                """Wait until done_event, cancel_event, or target_time.
+
+                Returns 'done', 'cancelled', or 'timeout'.
+                """
+                if cancel_event is None:
+                    if target_time is None:
+                        done_event.wait()
+                        return "done"
+                    remaining = target_time - time.monotonic()
+                    if remaining > 0 and done_event.wait(timeout=remaining):
+                        return "done"
+                    return "done" if done_event.is_set() else "timeout"
+
+                while True:
+                    if done_event.is_set():
+                        return "done"
+                    if cancel_event.is_set():
+                        return "cancelled"
+                    if target_time is not None:
+                        remaining = target_time - time.monotonic()
+                        if remaining <= 0:
+                            return "timeout"
+                        wait_sec = min(remaining, _CANCEL_POLL_INTERVAL_SEC)
+                    else:
+                        wait_sec = _CANCEL_POLL_INTERVAL_SEC
+                    if done_event.wait(timeout=wait_sec):
+                        return "done"
+
+            def _watchdog() -> None:
+                outcome = _wait_until(deadline)
+                if outcome == "done":
+                    return
+                if outcome == "cancelled":
+                    ida_kernwin.set_cancelled()
+                    _inject(_CancelInterrupt)
+                    return
+
+                # Timeout reached: trigger native cancel first and give
+                # cooperative tools a grace window to return partial results.
+                ida_kernwin.set_cancelled()
+                grace_deadline = time.monotonic() + _TIMEOUT_GRACE_SEC
+                grace_outcome = _wait_until(grace_deadline)
+                if grace_outcome == "done":
+                    return
+                if grace_outcome == "cancelled":
+                    _inject(_CancelInterrupt)
+                    return
+                _inject(_TimeoutInterrupt)
+
+            watchdog = threading.Thread(
+                target=_watchdog,
+                name=f"ida-sync-watchdog-{ff.__name__}",
+                daemon=True,
+            )
+            watchdog.start()
+
             try:
-                return ff()
+                try:
+                    return ff()
+                finally:
+                    with completion_lock:
+                        finished = True
+                        _set_async_exc(main_tid, None)
+            except _CancelInterrupt:
+                raise CancelledError("Request was cancelled") from None
+            except _TimeoutInterrupt:
+                raise IDASyncError(f"Tool timed out after {timeout:.2f}s") from None
             finally:
-                sys.setprofile(old_profile)
-                if native_timer is not None:
-                    native_timer.cancel()
+                with completion_lock:
+                    finished = True
+                    _set_async_exc(main_tid, None)
+                done_event.set()
+                watchdog.join(timeout=1.0)
                 # Sticky flag: clear unconditionally so the next tool starts
                 # with a clean state. Without this, every subsequent
                 # user_cancelled() returns True forever.

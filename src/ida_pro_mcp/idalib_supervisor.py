@@ -20,10 +20,11 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
 from typing import Annotated, Any, TypedDict
 
 
@@ -242,6 +243,8 @@ class IdalibSupervisor:
         self.sessions: dict[str, WorkerSession] = {}
         self.path_to_session: dict[str, str] = {}
         self._schema_worker: WorkerSession | None = None
+        self._schema_spawn_event: Event | None = None
+        self._pending_worker_spawns: int = 0
         self._tools_cache: dict[tuple[str, ...], list[dict]] = {}
         self._resources_cache: dict[str, list[dict]] = {}
         self._lock = RLock()
@@ -382,21 +385,61 @@ class IdalibSupervisor:
         """
         with self._lock:
             schema = self._schema_worker
+            spawn_event = self._schema_spawn_event
             self.sessions.clear()
             self.path_to_session.clear()
             self._schema_worker = None
+            self._schema_spawn_event = None
+        if spawn_event is not None:
+            spawn_event.set()
         if schema is not None:
             self._terminate_worker(schema)
 
     def _schema_or_idle_worker(self) -> WorkerSession:
-        with self._lock:
-            for worker in self.sessions.values():
-                if worker.backend == "worker" and worker.is_alive():
-                    return worker
-            if self._schema_worker is not None and self._schema_worker.is_alive():
-                return self._schema_worker
-            self._schema_worker = self._spawn_worker()
-            return self._schema_worker
+        while True:
+            wait_event: Event | None = None
+            leader_event: Event | None = None
+            with self._lock:
+                for worker in self.sessions.values():
+                    if worker.backend == "worker" and worker.is_alive():
+                        return worker
+                if self._schema_worker is not None and self._schema_worker.is_alive():
+                    return self._schema_worker
+                if self._schema_spawn_event is not None:
+                    wait_event = self._schema_spawn_event
+                else:
+                    leader_event = Event()
+                    self._schema_spawn_event = leader_event
+
+            if wait_event is not None:
+                wait_event.wait()
+                continue
+
+            assert leader_event is not None
+            spawned: WorkerSession | None = None
+            loser: WorkerSession | None = None
+            try:
+                spawned = self._spawn_worker()
+                with self._lock:
+                    if self._schema_spawn_event is leader_event:
+                        if self._schema_worker is not None and self._schema_worker.is_alive():
+                            winner = self._schema_worker
+                            loser = spawned
+                        else:
+                            self._schema_worker = spawned
+                            winner = spawned
+                    else:
+                        # shutdown() ran while we were spawning; do not store.
+                        winner = spawned
+            finally:
+                with self._lock:
+                    if self._schema_spawn_event is leader_event:
+                        self._schema_spawn_event = None
+                leader_event.set()
+
+            if loser is not None:
+                self._terminate_worker(loser)
+            return winner
 
     def _take_schema_worker_for_session(self) -> WorkerSession | None:
         if self._schema_worker is not None and self._schema_worker.is_alive():
@@ -406,30 +449,34 @@ class IdalibSupervisor:
         self._schema_worker = None
         return None
 
-    def _prune_dead_worker_sessions_locked(self) -> None:
+    def _prune_dead_worker_sessions_locked(self) -> list[WorkerSession]:
         stale_session_ids = [
             session.session_id
             for session in self.sessions.values()
             if session.backend == "worker" and session.owned and self._process_exited(session)
         ]
+        stale_sessions: list[WorkerSession] = []
         for session_id in stale_session_ids:
             stale = self._unregister_session_locked(session_id)
             if stale is not None:
-                self._terminate_worker(stale)
+                stale_sessions.append(stale)
+        return stale_sessions
 
-    def _allocate_worker_locked(self) -> WorkerSession:
+    def _reserve_worker_slot_locked(self) -> tuple[WorkerSession | None, list[WorkerSession]]:
         worker = self._take_schema_worker_for_session()
         if worker is not None:
-            return worker
+            self._pending_worker_spawns += 1
+            return worker, []
 
-        self._prune_dead_worker_sessions_locked()
+        stale_sessions = self._prune_dead_worker_sessions_locked()
         owned_workers = sum(
             1
             for session in self.sessions.values()
             if session.backend == "worker" and session.owned and session.is_alive()
         )
-        if self.max_workers <= 0 or owned_workers < self.max_workers:
-            return self._spawn_worker()
+        if self.max_workers <= 0 or (owned_workers + self._pending_worker_spawns) < self.max_workers:
+            self._pending_worker_spawns += 1
+            return None, stale_sessions
 
         raise RuntimeError(
             f"Maximum idalib worker count reached ({self.max_workers}). "
@@ -585,15 +632,14 @@ class IdalibSupervisor:
         fails on the database lock. Return the winner rather than erroring —
         and never clean up working files that are now the winner's.
         """
+        path_key = self._path_key(resolved)
         with self._lock:
-            existing = self.path_to_session.get(self._path_key(resolved))
-            if existing is None:
-                return None
-            session = self.sessions.get(existing)
-            if session is None or not self._session_is_usable(session):
-                return None
-            session.last_accessed = datetime.now()
-            return session
+            existing = self.path_to_session.get(path_key)
+            session = self.sessions.get(existing) if existing is not None else None
+        if session is None or not self._session_is_usable(session):
+            return None
+        session.last_accessed = datetime.now()
+        return session
 
     def _process_exited(self, session: WorkerSession) -> bool:
         process = session.process
@@ -753,6 +799,60 @@ class IdalibSupervisor:
             pid=int(instance["pid"]) if instance.get("pid") is not None else None,
         )
 
+    def _commit_session_cas(
+        self,
+        session: WorkerSession,
+        resolved_path: str,
+        *,
+        check_id_usable: bool = True,
+        release_pending_spawn: bool = False,
+    ) -> tuple[WorkerSession, bool]:
+        """Register `session` for `resolved_path` without holding `_lock` across probes.
+
+        Returns `(winning_session, committed)` where `committed` is True if `session`
+        was registered and False if an existing usable session for the same path won.
+        Raises `ValueError` if `session.session_id` collides with an existing session
+        for a different path.
+        """
+        path_key = self._path_key(resolved_path)
+        session_id = session.session_id
+        while True:
+            with self._lock:
+                existing_id = self.path_to_session.get(path_key)
+                existing_session = (
+                    self.sessions.get(existing_id) if existing_id is not None else None
+                )
+                if existing_session is None:
+                    if existing_id is not None:
+                        self._unregister_session_locked(existing_id)
+                    existing_by_id = self.sessions.get(session_id)
+                    if existing_by_id is None:
+                        self._register_session_locked(session, resolved_path)
+                        if release_pending_spawn:
+                            self._pending_worker_spawns = max(
+                                0, self._pending_worker_spawns - 1
+                            )
+                        return session, True
+                    if not check_id_usable:
+                        raise ValueError(f"Session already exists: {session_id}")
+                    probe_target = existing_by_id
+                    probe_kind = "id"
+                    probe_key = session_id
+                else:
+                    probe_target = existing_session
+                    probe_kind = "path"
+                    probe_key = existing_id
+
+            if self._session_is_usable(probe_target):
+                probe_target.last_accessed = datetime.now()
+                if probe_kind == "path":
+                    return probe_target, False
+                raise ValueError(f"Session already exists: {session_id}")
+
+            with self._lock:
+                if self.sessions.get(probe_key) is probe_target:
+                    self._unregister_session_locked(probe_key)
+
     def _adopt_worker_instance(
         self, resolved_path: str, session_id: str, instance: dict[str, Any]
     ) -> WorkerSession | None:
@@ -771,14 +871,17 @@ class IdalibSupervisor:
         )
         if not self._session_is_reachable(worker_stub):
             return None
-        self._register_session_locked(worker_stub, resolved_path)
-        logger.info(
-            "Adopted persistent worker %s:%s for %s",
-            worker_stub.host,
-            worker_stub.port,
-            resolved_path,
+        winning, committed = self._commit_session_cas(
+            worker_stub, resolved_path, check_id_usable=False
         )
-        return worker_stub
+        if committed:
+            logger.info(
+                "Adopted persistent worker %s:%s for %s",
+                worker_stub.host,
+                worker_stub.port,
+                resolved_path,
+            )
+        return winning
 
     def _launch_gui_and_adopt(self, resolved_path: str, session_id: str) -> WorkerSession:
         launched = _discovery.launch_gui_instance(resolved_path)
@@ -795,25 +898,18 @@ class IdalibSupervisor:
             "binary": launched.get("binary", Path(resolved_path).name),
             "idb_path": resolved_path,
         }
-        with self._lock:
-            existing = self.path_to_session.get(self._path_key(resolved_path))
-            if existing is not None:
-                existing_session = self.sessions.get(existing)
-                if existing_session is not None and self._session_is_usable(existing_session):
-                    existing_session.last_accessed = datetime.now()
-                    return existing_session
-                self._unregister_session_locked(existing)
-            if session_id in self.sessions:
-                raise ValueError(f"Session already exists: {session_id}")
-            session = self._make_gui_session(resolved_path, session_id, instance)
-            self._register_session_locked(session, resolved_path)
+        session = self._make_gui_session(resolved_path, session_id, instance)
+        winning, committed = self._commit_session_cas(
+            session, resolved_path, check_id_usable=False
+        )
+        if committed:
             logger.info(
                 "Launched and adopted GUI IDA %s:%s for %s",
                 session.host,
                 session.port,
                 resolved_path,
             )
-            return session
+        return winning
 
     def open_session(
         self,
@@ -831,138 +927,139 @@ class IdalibSupervisor:
                 f"Unknown mode: {mode!r}. Expected one of: {sorted(IDB_OPEN_MODES)}."
             )
         resolved = self._normalize_input_path(input_path)
+        path_key = self._path_key(resolved)
+
         with self._lock:
-            existing = self.path_to_session.get(self._path_key(resolved))
-            if existing is not None:
-                session = self.sessions.get(existing)
-                if session is not None and self._session_is_usable(session):
-                    session.last_accessed = datetime.now()
-                    return session
-                self._unregister_session_locked(existing)
+            existing = self.path_to_session.get(path_key)
+            existing_session = self.sessions.get(existing) if existing is not None else None
+        if existing_session is not None:
+            if self._session_is_usable(existing_session):
+                existing_session.last_accessed = datetime.now()
+                return existing_session
+            with self._lock:
+                if self.sessions.get(existing) is existing_session:
+                    self._unregister_session_locked(existing)
+        elif existing is not None:
+            with self._lock:
+                if self.path_to_session.get(path_key) == existing and existing not in self.sessions:
+                    self._unregister_session_locked(existing)
 
-            if session_id is None:
-                session_id = str(uuid.uuid4())[:8]
-            elif session_id in self.sessions:
-                raise ValueError(f"Session already exists: {session_id}")
+        if session_id is None:
+            session_id = str(uuid.uuid4())[:8]
+        else:
+            with self._lock:
+                if session_id in self.sessions:
+                    raise ValueError(f"Session already exists: {session_id}")
 
-            if mode in ("prefer_gui", "force_gui"):
-                gui_instance = self._find_instance_for_path(resolved, backend="gui")
-                if gui_instance is not None:
-                    session = self._make_gui_session(resolved, session_id, gui_instance)
-                    self._register_session_locked(session, resolved)
+        if mode in ("prefer_gui", "force_gui"):
+            gui_instance = self._find_instance_for_path(resolved, backend="gui")
+            if gui_instance is not None:
+                session = self._make_gui_session(resolved, session_id, gui_instance)
+                winning, committed = self._commit_session_cas(
+                    session, resolved, check_id_usable=False
+                )
+                if committed:
                     logger.info(
                         "Using GUI IDA instance %s:%s for %s",
                         session.host,
                         session.port,
                         resolved,
                     )
-                    return session
-                if mode == "force_gui":
-                    # Drop the lock so the long-running subprocess launch + poll
-                    # doesn't block other supervisor operations.
-                    break_for_launch = True
-                else:
-                    break_for_launch = False
-            else:
-                break_for_launch = False
-                # Headless modes never look at GUI instances. Try to attach
-                # to a persistent idalib worker that already has this path
-                # open (orphan from a previous supervisor).
-                worker_instance = self._find_instance_for_path(resolved, backend="worker")
-                if worker_instance is not None:
-                    adopted = self._adopt_worker_instance(resolved, session_id, worker_instance)
-                    if adopted is not None:
-                        return adopted
+                return winning
+            if mode == "force_gui":
+                return self._launch_gui_and_adopt(resolved, session_id)
+        else:
+            # Headless modes never look at GUI instances. Try to attach
+            # to a persistent idalib worker that already has this path
+            # open (orphan from a previous supervisor).
+            worker_instance = self._find_instance_for_path(resolved, backend="worker")
+            if worker_instance is not None:
+                adopted = self._adopt_worker_instance(resolved, session_id, worker_instance)
+                if adopted is not None:
+                    return adopted
 
-            if not break_for_launch:
-                worker = self._allocate_worker_locked()
-
-        if break_for_launch:
-            return self._launch_gui_and_adopt(resolved, session_id)
-
-        open_timeout = (WORKER_OPEN_TIMEOUT_SEC or None) if run_auto_analysis else None
-        preexisting_parts = self._existing_partial_database_parts(resolved)
+        reserved = False
         try:
-            opened = self.call_worker_tool(
-                worker,
-                "idb_open",
-                {
-                    "input_path": resolved,
-                    "run_auto_analysis": run_auto_analysis,
-                    "build_caches": build_caches,
-                    "init_hexrays": init_hexrays,
-                    "idle_ttl_sec": idle_ttl_sec,
-                    "preferred_session_id": session_id,
-                },
-                timeout=open_timeout,
+            with self._lock:
+                worker, stale_sessions = self._reserve_worker_slot_locked()
+                reserved = True
+            for stale in stale_sessions:
+                self._terminate_worker(stale)
+            if worker is None:
+                worker = self._spawn_worker()
+
+            open_timeout = (WORKER_OPEN_TIMEOUT_SEC or None) if run_auto_analysis else None
+            preexisting_parts = self._existing_partial_database_parts(resolved)
+            try:
+                opened = self.call_worker_tool(
+                    worker,
+                    "idb_open",
+                    {
+                        "input_path": resolved,
+                        "run_auto_analysis": run_auto_analysis,
+                        "build_caches": build_caches,
+                        "init_hexrays": init_hexrays,
+                        "idle_ttl_sec": idle_ttl_sec,
+                        "preferred_session_id": session_id,
+                    },
+                    timeout=open_timeout,
+                )
+                if isinstance(opened, dict) and opened.get("error"):
+                    raise RuntimeError(str(opened["error"]))
+            except TimeoutError:
+                self._terminate_worker(worker)
+                winner = self._concurrent_session_for_path(resolved)
+                if winner is not None:
+                    return winner
+                self._cleanup_partial_database(resolved, preserve=preexisting_parts)
+                raise RuntimeError(
+                    f"idalib worker timed out after {open_timeout:.0f}s while opening and "
+                    f"analyzing {resolved}. The binary may drive auto-analysis into an "
+                    f"unbounded loop. Retry with run_auto_analysis=false (open without "
+                    f"analysis and decompile on demand), or raise IDA_MCP_OPEN_TIMEOUT."
+                ) from None
+            except Exception:
+                self._terminate_worker(worker)
+                winner = self._concurrent_session_for_path(resolved)
+                if winner is not None:
+                    return winner
+                self._cleanup_partial_database(resolved, preserve=preexisting_parts)
+                raise
+
+            worker_session = opened.get("session", {}) if isinstance(opened, dict) else {}
+            session = WorkerSession(
+                session_id=session_id,
+                input_path=str(worker_session.get("input_path") or resolved),
+                filename=str(worker_session.get("filename") or Path(resolved).name),
+                is_analyzing=bool(worker_session.get("is_analyzing", False)),
+                metadata=dict(worker_session.get("metadata") or {}),
+                host=worker.host,
+                port=worker.port,
+                process=worker.process,
+                backend="worker",
+                owned=True,
+                pid=worker.process.pid if worker.process is not None else None,
+                last_warmup=opened.get("warmup") if isinstance(opened, dict) else None,
             )
-            if isinstance(opened, dict) and opened.get("error"):
-                raise RuntimeError(str(opened["error"]))
-        except TimeoutError:
-            self._terminate_worker(worker)
-            winner = self._concurrent_session_for_path(resolved)
-            if winner is not None:
-                return winner
-            self._cleanup_partial_database(resolved, preserve=preexisting_parts)
-            raise RuntimeError(
-                f"idalib worker timed out after {open_timeout:.0f}s while opening and "
-                f"analyzing {resolved}. The binary may drive auto-analysis into an "
-                f"unbounded loop. Retry with run_auto_analysis=false (open without "
-                f"analysis and decompile on demand), or raise IDA_MCP_OPEN_TIMEOUT."
-            ) from None
-        except Exception:
-            self._terminate_worker(worker)
-            winner = self._concurrent_session_for_path(resolved)
-            if winner is not None:
-                return winner
-            self._cleanup_partial_database(resolved, preserve=preexisting_parts)
-            raise
-
-        worker_session = opened.get("session", {}) if isinstance(opened, dict) else {}
-        session = WorkerSession(
-            session_id=session_id,
-            input_path=str(worker_session.get("input_path") or resolved),
-            filename=str(worker_session.get("filename") or Path(resolved).name),
-            is_analyzing=bool(worker_session.get("is_analyzing", False)),
-            metadata=dict(worker_session.get("metadata") or {}),
-            host=worker.host,
-            port=worker.port,
-            process=worker.process,
-            backend="worker",
-            owned=True,
-            pid=worker.process.pid if worker.process is not None else None,
-            last_warmup=opened.get("warmup") if isinstance(opened, dict) else None,
-        )
-        with self._lock:
-            existing = self.path_to_session.get(self._path_key(resolved))
-            if existing is not None:
-                existing_session = self.sessions.get(existing)
-                if existing_session is not None and self._session_is_usable(existing_session):
-                    existing_session.last_accessed = datetime.now()
-                else:
-                    self._unregister_session_locked(existing)
-                    existing_session = None
-            else:
-                existing_session = None
-
-            session_collision_error = None
-            if existing_session is None:
-                existing_by_id = self.sessions.get(session_id)
-                if existing_by_id is not None:
-                    if self._session_is_usable(existing_by_id):
-                        existing_by_id.last_accessed = datetime.now()
-                        session_collision_error = ValueError(f"Session already exists: {session_id}")
-                    else:
-                        self._unregister_session_locked(session_id)
-
-            if existing_session is None and session_collision_error is None:
-                self._register_session_locked(session, resolved)
-                return session
-
-        self._discard_opened_worker_session(worker)
-        if session_collision_error is not None:
-            raise session_collision_error
-        return existing_session
+            try:
+                winning, committed = self._commit_session_cas(
+                    session,
+                    resolved,
+                    check_id_usable=True,
+                    release_pending_spawn=True,
+                )
+            except ValueError:
+                self._discard_opened_worker_session(worker)
+                raise
+            if committed:
+                reserved = False
+                return winning
+            self._discard_opened_worker_session(worker)
+            return winning
+        finally:
+            if reserved:
+                with self._lock:
+                    self._pending_worker_spawns = max(0, self._pending_worker_spawns - 1)
 
     def _resolve_gui_fallback_path(self, session: WorkerSession) -> str:
         candidates = [session.input_path]
@@ -989,66 +1086,95 @@ class IdalibSupervisor:
             session.session_id,
         )
         resolved = self._resolve_gui_fallback_path(session)
-        with self._lock:
-            worker = self._allocate_worker_locked()
-        preexisting_parts = self._existing_partial_database_parts(resolved)
+        reserved = False
         try:
-            opened = self.call_worker_tool(
-                worker,
-                "idb_open",
-                {
-                    "input_path": resolved,
-                    "run_auto_analysis": False,
-                    "build_caches": True,
-                    "init_hexrays": True,
-                    "preferred_session_id": session.session_id,
-                },
-            )
-            if isinstance(opened, dict) and opened.get("error"):
-                raise RuntimeError(str(opened["error"]))
-        except Exception:
-            self._terminate_worker(worker)
-            self._cleanup_partial_database(resolved, preserve=preexisting_parts)
-            raise
+            with self._lock:
+                worker, stale_sessions = self._reserve_worker_slot_locked()
+                reserved = True
+            for stale in stale_sessions:
+                self._terminate_worker(stale)
+            if worker is None:
+                worker = self._spawn_worker()
 
-        worker_session = opened.get("session", {}) if isinstance(opened, dict) else {}
-        replacement = WorkerSession(
-            session_id=session.session_id,
-            input_path=str(worker_session.get("input_path") or resolved),
-            filename=str(worker_session.get("filename") or Path(resolved).name),
-            is_analyzing=bool(worker_session.get("is_analyzing", False)),
-            metadata={**session.metadata, **dict(worker_session.get("metadata") or {}), "fallback_from_gui": True},
-            host=worker.host,
-            port=worker.port,
-            process=worker.process,
-            backend="worker",
-            owned=True,
-            pid=worker.process.pid if worker.process is not None else None,
-            last_warmup=opened.get("warmup") if isinstance(opened, dict) else None,
-        )
-        with self._lock:
-            current = self.sessions.get(session.session_id)
-            if current is session:
-                self._register_session_locked(replacement, resolved)
-                return replacement
-            if current is not None and self._session_is_usable(current):
-                current.last_accessed = datetime.now()
-                replacement_session = current
-                reopen_error = None
-            else:
-                if current is not None:
-                    self._unregister_session_locked(session.session_id)
-                replacement_session = None
-                reopen_error = RuntimeError(
-                    f"Session '{session.session_id}' was closed or replaced while reopening headlessly"
+            preexisting_parts = self._existing_partial_database_parts(resolved)
+            try:
+                opened = self.call_worker_tool(
+                    worker,
+                    "idb_open",
+                    {
+                        "input_path": resolved,
+                        "run_auto_analysis": False,
+                        "build_caches": True,
+                        "init_hexrays": True,
+                        "preferred_session_id": session.session_id,
+                    },
                 )
+                if isinstance(opened, dict) and opened.get("error"):
+                    raise RuntimeError(str(opened["error"]))
+            except Exception:
+                self._terminate_worker(worker)
+                self._cleanup_partial_database(resolved, preserve=preexisting_parts)
+                raise
 
-        self._discard_opened_worker_session(worker)
-        if replacement_session is not None:
-            return replacement_session
-        if reopen_error is not None:
-            raise reopen_error
-        raise RuntimeError(f"Session '{session.session_id}' changed while reopening headlessly")
+            worker_session = opened.get("session", {}) if isinstance(opened, dict) else {}
+            replacement = WorkerSession(
+                session_id=session.session_id,
+                input_path=str(worker_session.get("input_path") or resolved),
+                filename=str(worker_session.get("filename") or Path(resolved).name),
+                is_analyzing=bool(worker_session.get("is_analyzing", False)),
+                metadata={
+                    **session.metadata,
+                    **dict(worker_session.get("metadata") or {}),
+                    "fallback_from_gui": True,
+                },
+                host=worker.host,
+                port=worker.port,
+                process=worker.process,
+                backend="worker",
+                owned=True,
+                pid=worker.process.pid if worker.process is not None else None,
+                last_warmup=opened.get("warmup") if isinstance(opened, dict) else None,
+            )
+
+            replacement_session: WorkerSession | None = None
+            reopen_error: RuntimeError | None = None
+            while True:
+                with self._lock:
+                    current = self.sessions.get(session.session_id)
+                    if current is session:
+                        self._register_session_locked(replacement, resolved)
+                        self._pending_worker_spawns = max(0, self._pending_worker_spawns - 1)
+                        reserved = False
+                        return replacement
+                    if current is None:
+                        reopen_error = RuntimeError(
+                            f"Session '{session.session_id}' was closed or replaced while reopening headlessly"
+                        )
+                        break
+
+                if self._session_is_usable(current):
+                    current.last_accessed = datetime.now()
+                    replacement_session = current
+                    break
+
+                with self._lock:
+                    if self.sessions.get(session.session_id) is current:
+                        self._unregister_session_locked(session.session_id)
+                        reopen_error = RuntimeError(
+                            f"Session '{session.session_id}' was closed or replaced while reopening headlessly"
+                        )
+                        break
+
+            self._discard_opened_worker_session(worker)
+            if replacement_session is not None:
+                return replacement_session
+            if reopen_error is not None:
+                raise reopen_error
+            raise RuntimeError(f"Session '{session.session_id}' changed while reopening headlessly")
+        finally:
+            if reserved:
+                with self._lock:
+                    self._pending_worker_spawns = max(0, self._pending_worker_spawns - 1)
 
     def resolve_session(self, database: str) -> WorkerSession:
         session = self.peek_session(database)
@@ -1162,13 +1288,15 @@ class IdalibSupervisor:
 
     def list_sessions(self) -> list[IdalibSessionListInfo]:
         with self._lock:
-            adopted = [
-                self._session_list_entry(session) for session in self.sessions.values()
-            ]
-            adopted_path_keys = {
-                key
-                for key in self.path_to_session
-            }
+            sessions_snapshot = list(self.sessions.values())
+            adopted_path_keys = set(self.path_to_session.keys())
+
+        if len(sessions_snapshot) <= 1:
+            adopted = [self._session_list_entry(session) for session in sessions_snapshot]
+        else:
+            max_workers = min(len(sessions_snapshot), 8)
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                adopted = list(executor.map(self._session_list_entry, sessions_snapshot))
 
         unadopted: list[IdalibSessionListInfo] = []
         try:
