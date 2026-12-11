@@ -521,6 +521,200 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                 http_mod.McpHttpRequestHandler._check_api_request = orig_check
                 http_mod.McpHttpRequestHandler.send_error = orig_send_error
 
+    def test_config_get_wcag_accessibility(self):
+        with _mocked_ida_env():
+            from html.parser import HTMLParser
+
+            http_mod = importlib.import_module("ida_pro_mcp.ida_mcp.http")
+
+            def sample_decompile():
+                """Decompile function at the given address."""
+
+            def sample_py_eval():
+                """Execute arbitrary Python code inside IDA."""
+
+            class DummyServer:
+                mcp_server = types.SimpleNamespace(
+                    tools=types.SimpleNamespace(
+                        methods={"decompile": sample_decompile, "py_eval": sample_py_eval}
+                    ),
+                    _register_http_connection=lambda _req: None,
+                    _unregister_http_connection=lambda _req: None,
+                )
+
+            captured: list[tuple[int, str]] = []
+            orig_setup = http_mod.McpHttpRequestHandler.setup
+            orig_handle = http_mod.McpHttpRequestHandler.handle
+            orig_finish = http_mod.McpHttpRequestHandler.finish
+            orig_get = http_mod.config_json_get
+            orig_tools = http_mod.ORIGINAL_TOOLS
+            orig_unsafe = http_mod.MCP_UNSAFE
+            try:
+                http_mod.McpHttpRequestHandler.setup = lambda self: None
+                http_mod.McpHttpRequestHandler.handle = lambda self: None
+                http_mod.McpHttpRequestHandler.finish = lambda self: None
+                http_mod.config_json_get = lambda _k, default=None: "local"
+                http_mod.ORIGINAL_TOOLS = {
+                    "decompile": sample_decompile,
+                    "py_eval": sample_py_eval,
+                }
+                http_mod.MCP_UNSAFE = {"py_eval"}
+
+                handler = http_mod.IdaMcpHttpRequestHandler(
+                    object(), ("127.0.0.1", 1234), DummyServer()
+                )
+                handler._send_html = lambda status, body: captured.append((status, body))
+                handler._handle_config_get()
+            finally:
+                http_mod.McpHttpRequestHandler.setup = orig_setup
+                http_mod.McpHttpRequestHandler.handle = orig_handle
+                http_mod.McpHttpRequestHandler.finish = orig_finish
+                http_mod.config_json_get = orig_get
+                http_mod.ORIGINAL_TOOLS = orig_tools
+                http_mod.MCP_UNSAFE = orig_unsafe
+
+            self.assertEqual(len(captured), 1)
+            status, html_body = captured[0]
+            self.assertEqual(status, 200)
+            self.assertTrue(html_body.lstrip().startswith("<!DOCTYPE html>"))
+
+            class ConfigPageParser(HTMLParser):
+                def __init__(self):
+                    super().__init__()
+                    self.tags: list[tuple[str, dict[str, str | None]]] = []
+                    self.text_by_id: dict[str, list[str]] = {}
+                    self.legend_texts: list[str] = []
+                    self.labels_by_for: dict[str, list[str]] = {}
+                    self._stack: list[tuple[str, dict[str, str | None]]] = []
+
+                def handle_starttag(self, tag, attrs):
+                    attr_map = dict(attrs)
+                    self.tags.append((tag, attr_map))
+                    self._stack.append((tag, attr_map))
+
+                def handle_endtag(self, tag):
+                    for idx in range(len(self._stack) - 1, -1, -1):
+                        if self._stack[idx][0] == tag:
+                            del self._stack[idx:]
+                            break
+
+                def handle_data(self, data):
+                    for tag, attr_map in self._stack:
+                        if tag == "legend":
+                            self.legend_texts.append(data)
+                        if tag == "label" and attr_map.get("for"):
+                            self.labels_by_for.setdefault(attr_map["for"], []).append(data)
+                        if attr_map.get("id"):
+                            self.text_by_id.setdefault(attr_map["id"], []).append(data)
+
+            parser = ConfigPageParser()
+            parser.feed(html_body)
+
+            # SC 3.1.1 & Landmarks: <html lang="en"> and <main>
+            html_tags = [attrs for tag, attrs in parser.tags if tag == "html"]
+            self.assertEqual(len(html_tags), 1)
+            self.assertEqual(html_tags[0].get("lang"), "en")
+            self.assertTrue(any(tag == "main" for tag, _ in parser.tags))
+
+            # SC 1.3.1 & SC 2.1.1: <fieldset>/<legend> and inline aria-describedby descriptions (no hover tooltips)
+            self.assertTrue(any(tag == "fieldset" for tag, _ in parser.tags))
+            self.assertIn("API Access", "".join(parser.legend_texts).strip())
+            self.assertFalse(
+                any(
+                    tag == "span" and (attrs.get("class") == "tooltip" or "title" in attrs)
+                    for tag, attrs in parser.tags
+                )
+            )
+            cors_radios = [
+                attrs
+                for tag, attrs in parser.tags
+                if tag == "input"
+                and attrs.get("type") == "radio"
+                and attrs.get("name") == "cors_policy"
+            ]
+            self.assertEqual(
+                {r.get("value") for r in cors_radios},
+                {"unrestricted", "local", "direct"},
+            )
+            for radio in cors_radios:
+                radio_id = radio.get("id")
+                desc_id = radio.get("aria-describedby")
+                self.assertTrue(radio_id)
+                self.assertTrue(desc_id)
+                self.assertIn(radio_id, parser.labels_by_for)
+                self.assertTrue("".join(parser.text_by_id.get(desc_id, [])).strip())
+                if radio.get("value") == "local":
+                    self.assertIn("checked", radio)
+
+            # SC 4.1.2: Quick-select controls are native <button type="button">, never <a href="#">
+            self.assertFalse(
+                any(tag == "a" and attrs.get("href") == "#" for tag, attrs in parser.tags)
+            )
+            quick_buttons = [
+                attrs
+                for tag, attrs in parser.tags
+                if tag == "button" and attrs.get("type") == "button"
+            ]
+            # Rendered both above and below the tools list (3 actions x 2 toolbars = 6 buttons)
+            self.assertEqual(len(quick_buttons), 6)
+            onclicks = {b.get("onclick") for b in quick_buttons}
+            self.assertEqual(
+                onclicks,
+                {"setTools('all')", "setTools('none')", "setTools('disable-unsafe')"},
+            )
+
+            # SC 3.3.2 & SC 4.1.2: Profile textarea has explicit <label> and aria-describedby instructions
+            textareas = [
+                attrs
+                for tag, attrs in parser.tags
+                if tag == "textarea" and attrs.get("name") == "profile_text"
+            ]
+            self.assertEqual(len(textareas), 1)
+            ta = textareas[0]
+            self.assertEqual(ta.get("id"), "profile-text")
+            self.assertEqual(
+                "".join(parser.labels_by_for.get("profile-text", [])).strip(),
+                "Profile contents",
+            )
+            help_id = ta.get("aria-describedby")
+            self.assertTrue(help_id)
+            self.assertIn(
+                "Paste profile contents",
+                "".join(parser.text_by_id.get(help_id, [])),
+            )
+
+            # SC 1.4.3 & SC 2.4.7: Dark-mode contrast tokens and :focus-visible outlines
+            for expected_css in (
+                "#7cc4ff",
+                "#b8a4ff",
+                "#0052cc",
+                "#242424",
+                "--input-border: #767676",
+                ":focus-visible",
+            ):
+                self.assertIn(expected_css, html_body)
+            self.assertRegex(html_body, r"textarea::placeholder\s*\{\s*color: var\(--muted\);")
+
+            # Form contract preserved for POST /config
+            forms = [attrs for tag, attrs in parser.tags if tag == "form"]
+            self.assertEqual(len(forms), 1)
+            self.assertEqual(forms[0].get("method"), "post")
+            self.assertEqual(forms[0].get("action"), "/config")
+            tool_checkboxes = [
+                attrs
+                for tag, attrs in parser.tags
+                if tag == "input" and attrs.get("type") == "checkbox" and "data-tool" in attrs
+            ]
+            self.assertEqual({cb.get("name") for cb in tool_checkboxes}, {"decompile", "py_eval"})
+            self.assertTrue(
+                any(
+                    tag == "input"
+                    and attrs.get("type") == "submit"
+                    and attrs.get("name") == "apply_profile"
+                    for tag, attrs in parser.tags
+                )
+            )
+
 
 class HashingAndSurveyTests(unittest.TestCase):
     def test_chunked_file_hashing_matches_full_hashes(self):
