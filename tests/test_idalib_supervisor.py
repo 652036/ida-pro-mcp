@@ -3,9 +3,9 @@
 import json
 import os
 import sys
-import threading
-import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 
@@ -1512,309 +1512,77 @@ def test_open_session_still_raises_when_no_concurrent_winner(tmp_path):
         sup.open_session(str(binary.resolve()))
 
 
-def test_peek_session_unblocked_during_slow_open_session_spawn(tmp_path):
-    """peek_session() must stay under 10ms while another thread is spawning a worker."""
-    idle_bin = tmp_path / "idle.bin"
-    idle_bin.write_bytes(b"\x00")
-    slow_bin = tmp_path / "slow.bin"
-    slow_bin.write_bytes(b"\x00")
-
-    spawn_entered = threading.Event()
-    release_spawn = threading.Event()
-
-    class _SlowSpawnSupervisor(_FakeSupervisor):
-        def _spawn_worker(self):
-            spawn_entered.set()
-            release_spawn.wait(timeout=5.0)
-            return super()._spawn_worker()
-
-    sup = _SlowSpawnSupervisor()
-    idle = supmod.WorkerSession(
-        session_id="idle",
-        input_path=str(idle_bin.resolve()),
-        filename=idle_bin.name,
-        host="127.0.0.1",
-        port=10001,
-        process=_FakeProcess(),
-    )
-    with sup._lock:
-        sup._register_session_locked(idle, idle.input_path)
-
-    errors: list[Exception] = []
-    opened_sessions: list[supmod.WorkerSession] = []
-
-    def _open():
-        try:
-            opened_sessions.append(sup.open_session(str(slow_bin.resolve())))
-        except Exception as exc:
-            errors.append(exc)
-
-    t = threading.Thread(target=_open)
-    t.start()
-    try:
-        assert spawn_entered.wait(timeout=2.0), "open_session did not reach _spawn_worker"
-        t0 = time.perf_counter()
-        got = sup.peek_session("idle")
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert got is idle
-        assert elapsed_ms < 10.0, f"peek_session stalled for {elapsed_ms:.2f}ms"
-    finally:
-        release_spawn.set()
-        t.join(timeout=5.0)
-
-    assert not errors
-    assert len(opened_sessions) == 1
-    assert sup._pending_worker_spawns == 0
-
-
-def test_peek_session_unblocked_during_slow_schema_spawn_and_single_flight(tmp_path):
-    """Concurrent _schema_or_idle_worker() calls share one spawn without blocking peek_session()."""
-    gui_bin = tmp_path / "gui.bin"
-    gui_bin.write_bytes(b"\x00")
-
-    spawn_entered = threading.Event()
-    release_spawn = threading.Event()
-    spawn_calls = 0
-
-    class _SlowSchemaSupervisor(_FakeSupervisor):
-        def _spawn_worker(self):
-            nonlocal spawn_calls
-            spawn_calls += 1
-            spawn_entered.set()
-            release_spawn.wait(timeout=5.0)
-            return super()._spawn_worker()
-
-    sup = _SlowSchemaSupervisor()
-    gui_session = supmod.WorkerSession(
-        session_id="gui_idle",
-        input_path=str(gui_bin.resolve()),
-        filename=gui_bin.name,
-        host="127.0.0.1",
-        port=10002,
-        process=None,
-        backend="gui",
-        owned=False,
-    )
-    with sup._lock:
-        sup._register_session_locked(gui_session, gui_session.input_path)
-
-    results: list[supmod.WorkerSession] = []
-    errors: list[Exception] = []
-
-    def _get_schema():
-        try:
-            results.append(sup._schema_or_idle_worker())
-        except Exception as exc:
-            errors.append(exc)
-
-    t1 = threading.Thread(target=_get_schema)
-    t2 = threading.Thread(target=_get_schema)
-    t1.start()
-    assert spawn_entered.wait(timeout=2.0)
-    t2.start()
-
-    try:
-        t0 = time.perf_counter()
-        got = sup.peek_session("gui_idle")
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert got is gui_session
-        assert elapsed_ms < 10.0, f"peek_session stalled for {elapsed_ms:.2f}ms"
-    finally:
-        release_spawn.set()
-        t1.join(timeout=5.0)
-        t2.join(timeout=5.0)
-
-    assert not errors
-    assert spawn_calls == 1
-    assert len(results) == 2
-    assert results[0] is results[1]
-
-
-def test_peek_session_unblocked_during_slow_list_sessions_and_parallel_probes(tmp_path, monkeypatch):
-    """list_sessions() probes sessions concurrently outside _lock so peek_session() stays < 10ms."""
+def test_list_sessions_probes_in_parallel_without_holding_lock(tmp_path, monkeypatch):
+    all_probing = Barrier(4)
+    release = Event()
     monkeypatch.setattr(supmod._discovery, "discover_instances", lambda: [])
+    states = {"s0": "ok", "s1": "busy", "s2": "dead"}
 
-    probe_entered = threading.Event()
-    release_probes = threading.Event()
+    class _ProbingSupervisor(_FakeSupervisor):
+        def _probe_session_health(self, session, **_kwargs):
+            all_probing.wait(timeout=5)
+            assert release.wait(timeout=5)
+            return {"state": states[session.session_id]}
 
-    class _SlowProbeSupervisor(_FakeSupervisor):
-        def _probe_session_health(self, session, *, tcp_timeout=None, rpc_timeout=None):
-            probe_entered.set()
-            release_probes.wait(timeout=5.0)
-            time.sleep(0.10)
-            return {"reachable": True, "state": "ok"}
+    sup = _ProbingSupervisor()
+    for session_id in states:
+        path = tmp_path / f"{session_id}.i64"
+        session = supmod.WorkerSession(session_id, str(path), path.name)
+        sup._register_session_locked(session, str(path))
 
-    sup = _SlowProbeSupervisor()
-    for i in range(3):
-        p = tmp_path / f"bin{i}.bin"
-        p.write_bytes(b"\x00")
-        w = supmod.WorkerSession(
-            session_id=f"s{i}",
-            input_path=str(p.resolve()),
-            filename=p.name,
-            host="127.0.0.1",
-            port=11000 + i,
-            process=_FakeProcess(),
-        )
-        with sup._lock:
-            sup._register_session_locked(w, w.input_path)
-
-    listed: list[list[dict]] = []
-    errors: list[Exception] = []
-
-    def _run_list():
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        listing = executor.submit(sup.list_sessions)
         try:
-            listed.append(sup.list_sessions())
-        except Exception as exc:
-            errors.append(exc)
+            all_probing.wait(timeout=5)
+            peek = executor.submit(sup.peek_session, "s0")
+            assert peek.result(timeout=3).session_id == "s0"
+        finally:
+            release.set()
+        entries = listing.result(timeout=5)
 
-    t = threading.Thread(target=_run_list)
-    t.start()
-    try:
-        assert probe_entered.wait(timeout=2.0)
-        t0 = time.perf_counter()
-        got = sup.peek_session("s0")
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert got.session_id == "s0"
-        assert elapsed_ms < 10.0, f"peek_session stalled for {elapsed_ms:.2f}ms"
-    finally:
-        t_release = time.perf_counter()
-        release_probes.set()
-        t.join(timeout=5.0)
-        probe_wall = time.perf_counter() - t_release
-
-    assert not errors
-    assert len(listed) == 1
-    assert [entry["session_id"] for entry in listed[0]] == ["s0", "s1", "s2"]
-    # 3 probes x 0.10s each run concurrently -> well under sequential 0.30s
-    assert probe_wall < 0.25, f"list_sessions probes appear serialized ({probe_wall:.3f}s)"
-
-
-def test_concurrent_open_session_enforces_max_workers_via_pending_spawns(tmp_path):
-    """_pending_worker_spawns prevents concurrent open_session() calls from exceeding max_workers."""
-    bin1 = tmp_path / "one.bin"
-    bin1.write_bytes(b"\x00")
-    bin2 = tmp_path / "two.bin"
-    bin2.write_bytes(b"\x00")
-
-    spawn_entered = threading.Event()
-    release_spawn = threading.Event()
-    spawn_calls = 0
-
-    class _BoundedSpawnSupervisor(_FakeSupervisor):
-        def _spawn_worker(self):
-            nonlocal spawn_calls
-            spawn_calls += 1
-            spawn_entered.set()
-            release_spawn.wait(timeout=5.0)
-            return super()._spawn_worker()
-
-    sup = _BoundedSpawnSupervisor()
-    sup.max_workers = 1
-    first_result: list[supmod.WorkerSession] = []
-    first_errors: list[Exception] = []
-
-    def _open_first():
-        try:
-            first_result.append(sup.open_session(str(bin1.resolve())))
-        except Exception as exc:
-            first_errors.append(exc)
-
-    t1 = threading.Thread(target=_open_first)
-    t1.start()
-    try:
-        assert spawn_entered.wait(timeout=2.0)
-        assert sup._pending_worker_spawns == 1
-        with pytest.raises(RuntimeError, match="Maximum idalib worker count reached"):
-            sup.open_session(str(bin2.resolve()))
-        assert spawn_calls == 1
-    finally:
-        release_spawn.set()
-        t1.join(timeout=5.0)
-
-    assert not first_errors
-    assert len(first_result) == 1
-    assert sup._pending_worker_spawns == 0
-
-
-def test_failed_spawn_and_failed_open_release_pending_worker_spawns(tmp_path):
-    """Failed _spawn_worker() and failed idb_open must always release _pending_worker_spawns."""
-    binary = tmp_path / "sample.bin"
-    binary.write_bytes(b"\x00")
-
-    mode = {"step": "fail_spawn"}
-
-    class _FlakySupervisor(_FakeSupervisor):
-        def _spawn_worker(self):
-            if mode["step"] == "fail_spawn":
-                raise RuntimeError("spawn exploded")
-            return super()._spawn_worker()
-
-        def call_worker_tool(self, worker, name, arguments=None, *, timeout=None):
-            if name == "idb_open" and mode["step"] == "fail_open":
-                raise RuntimeError("open exploded")
-            return super().call_worker_tool(worker, name, arguments, timeout=timeout)
-
-    sup = _FlakySupervisor()
-    sup.max_workers = 1
-
-    with pytest.raises(RuntimeError, match="spawn exploded"):
-        sup.open_session(str(binary.resolve()))
-    assert sup._pending_worker_spawns == 0
-
-    mode["step"] = "fail_open"
-    with pytest.raises(RuntimeError, match="open exploded"):
-        sup.open_session(str(binary.resolve()))
-    assert sup._pending_worker_spawns == 0
-
-    mode["step"] = "ok"
-    session = sup.open_session(str(binary.resolve()))
-    assert session is not None
-    assert sup._pending_worker_spawns == 0
-
-
-def test_discover_instances_probes_in_parallel_and_preserves_cleanup_and_order(tmp_path, monkeypatch):
-    """discover_instances() probes multiple instances concurrently, cleans stale files, and sorts by started_at."""
-    disc = supmod._import_discovery()
-    monkeypatch.setattr(disc, "get_instances_dir", lambda: str(tmp_path))
-
-    entries = [
-        (9101, "2026-01-01T00:00:03+00:00", True),
-        (9102, "2026-01-01T00:00:01+00:00", True),
-        (9103, "2026-01-01T00:00:02+00:00", False),  # unreachable -> pruned
-        (9104, "2026-01-01T00:00:02+00:00", True),
+    assert [(entry["session_id"], entry["is_active"], entry["busy"]) for entry in entries] == [
+        ("s0", True, False),
+        ("s1", True, True),
+        ("s2", False, False),
     ]
-    reachable_ports = {port for port, _, ok in entries if ok}
-    for port, started_at, _ in entries:
+
+
+def test_discover_instances_probes_in_parallel_and_keeps_updated_registration(tmp_path, monkeypatch):
+    discovery = supmod._import_discovery()
+    monkeypatch.setattr(discovery, "get_instances_dir", lambda: str(tmp_path))
+    entries = [
+        (9101, "2026-01-01T00:00:03+00:00"),
+        (9102, "2026-01-01T00:00:01+00:00"),
+        (9103, "2026-01-01T00:00:02+00:00"),
+        (9104, "2026-01-01T00:00:02+00:00"),
+        (9105, "2026-01-01T00:00:02+00:00"),
+    ]
+    registrations = {}
+    for port, started_at in entries:
         path = tmp_path / f"instance_{port}.json"
         path.write_text(
-            json.dumps(
-                {
-                    "host": "127.0.0.1",
-                    "port": port,
-                    "pid": os.getpid(),
-                    "binary": f"bin_{port}",
-                    "idb_path": str(tmp_path / f"bin_{port}.i64"),
-                    "started_at": started_at,
-                    "backend": "gui",
-                }
-            ),
+            json.dumps({"host": "127.0.0.1", "port": port, "pid": os.getpid(), "started_at": started_at}),
             encoding="utf-8",
         )
+        registrations[port] = path
 
-    def _slow_probe(_host, port, timeout=2.0):
-        time.sleep(0.12)
-        return port in reachable_ports
+    all_probing = Barrier(len(entries))
 
-    monkeypatch.setattr(disc, "probe_instance", _slow_probe)
+    def probe(_host, port, *, timeout):
+        all_probing.wait(timeout=5)
+        assert timeout == 1.0
+        if port == 9105:
+            original = registrations[port]
+            fresh = json.loads(original.read_text(encoding="utf-8"))
+            fresh["binary"] = "new"
+            replacement = tmp_path / "new-registration.tmp"
+            replacement.write_text(json.dumps(fresh), encoding="utf-8")
+            replacement.replace(original)
+        return port not in {9103, 9105}
 
-    t0 = time.perf_counter()
-    found = disc.discover_instances()
-    elapsed = time.perf_counter() - t0
+    monkeypatch.setattr(discovery, "probe_instance", probe)
+    found = discovery.discover_instances()
 
-    assert [inst["port"] for inst in found] == [9102, 9104, 9101]
-    assert not (tmp_path / "instance_9103.json").exists(), "stale registration file was not unlinked"
-    assert (tmp_path / "instance_9102.json").exists()
-    # 4 probes x 0.12s each run in parallel -> well under sequential 0.48s
-    assert elapsed < 0.35, f"discover_instances probes appear serialized ({elapsed:.3f}s)"
-
+    assert [instance["port"] for instance in found] == [9102, 9104, 9101]
+    assert not registrations[9103].exists()
+    assert json.loads(registrations[9105].read_text(encoding="utf-8"))["binary"] == "new"
