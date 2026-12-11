@@ -689,9 +689,11 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                 "#b8a4ff",
                 "#0052cc",
                 "#242424",
+                "--input-border: #767676",
                 ":focus-visible",
             ):
                 self.assertIn(expected_css, html_body)
+            self.assertRegex(html_body, r"textarea::placeholder\s*\{\s*color: var\(--muted\);")
 
             # Form contract preserved for POST /config
             forms = [attrs for tag, attrs in parser.tags if tag == "form"]

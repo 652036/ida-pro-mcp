@@ -424,7 +424,7 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
     --secondary-border: #666666;
     --input-bg: #242424;
     --input-text: #e0e0e0;
-    --input-border: #555555;
+    --input-border: #767676;
     --hover: #2a2a2a;
     --focus-ring: #7cc4ff;
   }
@@ -602,6 +602,11 @@ textarea {
   font-family: monospace;
   font-size: 0.9rem;
   line-height: 1.4;
+}
+
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
 }
 
 input[type="submit"] {
