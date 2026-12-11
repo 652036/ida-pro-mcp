@@ -375,7 +375,8 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
         """Sends the configuration page with checkboxes."""
         cors_policy = config_json_get("cors_policy", DEFAULT_CORS_POLICY)
 
-        body = """<html>
+        body = """<!DOCTYPE html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -383,19 +384,49 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
   <style>
 :root {
   --bg: #ffffff;
+  --surface: #f8f9fa;
   --text: #1a1a1a;
-  --border: #e0e0e0;
-  --accent: #0066cc;
+  --muted: #525252;
+  --border: #d0d7de;
+  --accent: #0052cc;
+  --btn-bg: #0052cc;
+  --btn-hover: #003d99;
+  --btn-text: #ffffff;
+  --link: #0052cc;
+  --link-visited: #5a32a3;
+  --secondary-bg: #f0f2f5;
+  --secondary-hover: #e2e6ea;
+  --secondary-text: #1a1a1a;
+  --secondary-border: #b8c0cc;
+  --input-bg: #ffffff;
+  --input-text: #1a1a1a;
+  --input-border: #8c959f;
   --hover: #f5f5f5;
+  --focus-ring: #0052cc;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #1a1a1a;
+    --surface: #222222;
     --text: #e0e0e0;
-    --border: #333333;
+    --muted: #b3b3b3;
+    --border: #444444;
     --accent: #4da6ff;
+    --btn-bg: #0052cc;
+    --btn-hover: #0042a6;
+    --btn-text: #ffffff;
+    --link: #7cc4ff;
+    --link-visited: #b8a4ff;
+    --secondary-bg: #2a2a2a;
+    --secondary-hover: #363636;
+    --secondary-text: #e0e0e0;
+    --secondary-border: #666666;
+    --input-bg: #242424;
+    --input-text: #e0e0e0;
+    --input-border: #555555;
     --hover: #2a2a2a;
+    --focus-ring: #7cc4ff;
   }
 }
 
@@ -410,56 +441,183 @@ body {
   max-width: 800px;
   margin: 2rem auto;
   padding: 1rem;
-  line-height: 1.4;
+  line-height: 1.5;
+  overflow-wrap: break-word;
 }
 
 h1 {
   font-size: 1.5rem;
-  margin-bottom: 1rem;
+  margin-top: 0;
+  margin-bottom: 1.25rem;
   border-bottom: 1px solid var(--border);
   padding-bottom: 0.5rem;
 }
 
 h2 {
   font-size: 1.1rem;
-  margin-top: 1.5rem;
+  margin-top: 1.75rem;
   margin-bottom: 0.5rem;
 }
 
-label {
+a {
+  color: var(--link);
+  text-underline-offset: 2px;
+}
+
+a:visited {
+  color: var(--link-visited);
+}
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+fieldset {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1rem 1.25rem;
+  margin: 1.25rem 0 0;
+  background: var(--surface);
+}
+
+legend {
+  font-size: 1.1rem;
+  font-weight: 600;
+  padding: 0 0.4rem;
+}
+
+.cors-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: 4px;
+}
+
+.cors-option:hover {
+  background: var(--hover);
+}
+
+.cors-option + .cors-option {
+  margin-top: 0.5rem;
+}
+
+.cors-option input[type="radio"] {
+  margin-top: 0.25rem;
+  flex-shrink: 0;
+}
+
+.cors-option-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.cors-option label {
   display: block;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.option-desc {
+  margin: 0.2rem 0 0;
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+
+.tool-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
   padding: 0.25rem 0.5rem;
   border-radius: 4px;
   cursor: pointer;
 }
 
-label:hover {
+.tool-option:hover {
   background: var(--hover);
+}
+
+.tool-option input[type="checkbox"] {
+  margin-top: 0.25rem;
+  flex-shrink: 0;
 }
 
 input[type="checkbox"],
 input[type="radio"] {
-  margin-right: 0.5rem;
   accent-color: var(--accent);
+}
+
+.quick-select {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+  margin: 0.75rem 0;
+}
+
+.quick-select-label {
+  color: var(--muted);
+}
+
+.quick-btn {
+  padding: 0.25rem 0.65rem;
+  background: var(--secondary-bg);
+  color: var(--secondary-text);
+  border: 1px solid var(--secondary-border);
+  border-radius: 4px;
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.quick-btn:hover {
+  background: var(--secondary-hover);
+}
+
+.help-text {
+  font-size: 0.9rem;
+  margin: 0.5rem 0;
+}
+
+.field-label {
+  display: block;
+  font-size: 0.95rem;
+  font-weight: 500;
+  margin: 0.75rem 0 0.35rem;
+}
+
+textarea {
+  display: block;
+  width: 100%;
+  padding: 0.6rem 0.75rem;
+  background: var(--input-bg);
+  color: var(--input-text);
+  border: 1px solid var(--input-border);
+  border-radius: 4px;
+  font-family: monospace;
+  font-size: 0.9rem;
+  line-height: 1.4;
 }
 
 input[type="submit"] {
   margin-top: 1rem;
-  padding: 0.6rem 1.5rem;
-  background: var(--accent);
-  color: white;
+  padding: 0.55rem 1.4rem;
+  background: var(--btn-bg);
+  color: var(--btn-text);
   border: none;
   border-radius: 4px;
   cursor: pointer;
-  font-size: 1rem;
+  font-size: 0.95rem;
+  font-weight: 500;
 }
 
 input[type="submit"]:hover {
-  opacity: 0.9;
-}
-
-.tooltip {
-  border-bottom: 1px dotted var(--text);
+  background: var(--btn-hover);
 }
   </style>
   <script defer>
@@ -473,11 +631,13 @@ input[type="submit"]:hover {
   </script>
 </head>
 <body>
+<main>
 <h1>IDA Pro MCP Config</h1>
 
 <form method="post" action="/config">
 
-<h2>API Access</h2>
+<fieldset>
+<legend>API Access</legend>
 """
         cors_options = [
             (
@@ -496,21 +656,34 @@ input[type="submit"]:hover {
                 "Browser-based requests are blocked. Only direct clients like curl, MCP tools, or Claude Desktop can connect.",
             ),
         ]
-        for value, label, tooltip in cors_options:
-            checked = "checked" if cors_policy == value else ""
-            body += f'<label><input type="radio" name="cors_policy" value="{html.escape(value)}" {checked}><span class="tooltip" title="{html.escape(tooltip)}">{html.escape(label)}</span></label>'
-        body += "<br><input type='submit' value='Save'>"
+        for value, label, description in cors_options:
+            escaped_value = html.escape(value)
+            input_id = f"cors-{escaped_value}"
+            desc_id = f"{input_id}-desc"
+            checked = " checked" if cors_policy == value else ""
+            body += (
+                '<div class="cors-option">'
+                f'<input type="radio" id="{input_id}" name="cors_policy" '
+                f'value="{escaped_value}" aria-describedby="{desc_id}"{checked}>'
+                '<div class="cors-option-body">'
+                f'<label for="{input_id}">{html.escape(label)}</label>'
+                f'<p id="{desc_id}" class="option-desc">{html.escape(description)}</p>'
+                "</div>"
+                "</div>"
+            )
+        body += "</fieldset>"
+        body += '<input type="submit" value="Save">'
 
-        quick_select = """<p style="font-size: 0.9rem; margin: 0.5rem 0;">
-  Select:
-  <a href="#" onclick="setTools('all'); return false;">All</a> ·
-  <a href="#" onclick="setTools('none'); return false;">None</a> ·
-  <a href="#" onclick="setTools('disable-unsafe'); return false;">Disable unsafe</a>
-</p>"""
+        quick_select = """<div class="quick-select" role="group" aria-label="Quick select tools">
+  <span class="quick-select-label">Select:</span>
+  <button type="button" class="quick-btn" onclick="setTools('all')">All</button>
+  <button type="button" class="quick-btn" onclick="setTools('none')">None</button>
+  <button type="button" class="quick-btn" onclick="setTools('disable-unsafe')">Disable unsafe</button>
+</div>"""
 
         body += "<h2>Enabled Tools</h2>"
         body += (
-            '<p style="font-size: 0.9rem; margin: 0.5rem 0;">'
+            '<p class="help-text">'
             '<a href="/profile.txt" download>Export as --profile file</a>'
             "</p>"
         )
@@ -522,24 +695,31 @@ input[type="submit"]:hover {
             unsafe_prefix = "⚠️ " if name in MCP_UNSAFE else ""
             checked = " checked" if name in self.mcp_server.tools.methods else ""
             unsafe_attr = " data-unsafe" if name in MCP_UNSAFE else ""
-            body += f"<label><input type='checkbox' name='{html.escape(name)}' value='{html.escape(name)}'{checked}{unsafe_attr} data-tool>{unsafe_prefix}{html.escape(name)}: {html.escape(description)}</label>"
+            body += (
+                '<label class="tool-option">'
+                f"<input type='checkbox' name='{html.escape(name)}' "
+                f"value='{html.escape(name)}'{checked}{unsafe_attr} data-tool>"
+                f"<span>{unsafe_prefix}{html.escape(name)}: {html.escape(description)}</span>"
+                "</label>"
+            )
         body += quick_select
-        body += "<br><input type='submit' value='Save'>"
+        body += '<input type="submit" value="Save">'
 
         body += "<h2>Import Profile</h2>"
         body += (
-            "<p style='font-size: 0.9rem; margin: 0.5rem 0;'>"
+            '<p id="profile-help" class="help-text">'
             "Paste profile contents (one tool name per line, <code>#</code> for comments) "
             "to replace the current Enabled Tools selection."
             "</p>"
         )
+        body += '<label for="profile-text" class="field-label">Profile contents</label>'
         body += (
-            "<textarea name='profile_text' rows='6' "
-            "style='width:100%;font-family:monospace;' "
-            "placeholder='# paste profile here'></textarea>"
+            '<textarea id="profile-text" name="profile_text" rows="6" '
+            'aria-describedby="profile-help" '
+            'placeholder="# paste profile here"></textarea>'
         )
-        body += "<br><input type='submit' name='apply_profile' value='Apply profile'>"
-        body += "</form></body></html>"
+        body += '<input type="submit" name="apply_profile" value="Apply profile">'
+        body += "</form></main></body></html>"
         self._send_html(200, body)
 
     def _handle_config_post(self):
