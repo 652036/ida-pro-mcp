@@ -8,8 +8,11 @@ from .zeromcp import (
     McpServer,
     McpToolError,
     McpHttpRequestHandler,
+    ToolErrorResult,
+    format_tool_content_summary,
     get_current_request_external_base_url,
 )
+from .zeromcp.mcp import _legacy_dual_payload_enabled
 
 MCP_UNSAFE: set[str] = set()
 MCP_EXTENSIONS: dict[str, set[str]] = {}  # group -> set of function names
@@ -19,9 +22,23 @@ MCP_SERVER = McpServer("ida-pro-mcp", extensions=MCP_EXTENSIONS)
 # Output Size Limiting
 # ============================================================================
 
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= 0 else default
+    except ValueError:
+        return default
+
+
 OUTPUT_LIMIT_MAX_CHARS = 50000
 OUTPUT_CACHE_MAX_SIZE = 100
+OUTPUT_CACHE_MAX_BYTES = _env_int("IDA_MCP_OUTPUT_CACHE_MAX_BYTES", 32 * 1024 * 1024)
 _output_cache: OrderedDict[str, Any] = OrderedDict()
+_output_cache_sizes: dict[str, int] = {}
+_output_cache_total_bytes: int = 0
 _output_cache_lock = threading.Lock()
 _DOWNLOAD_BASE_URL_DEFAULT = "http://127.0.0.1:13337"
 
@@ -92,28 +109,39 @@ def _truncate_value_with_limits(
 
 
 def _truncate_value(value: Any, depth: int = 0) -> Any:
-    """Build a schema-preserving preview bounded across the whole value."""
+    """Build a schema-preserving preview bounded across the whole value.
+
+    Uses a fast-path check on the loosest tier followed by binary search over
+    the remaining tiers, guaranteeing at most 3 JSON serialization checks.
+    """
     limits = (
         (OUTPUT_LIMIT_PREVIEW_STR_LEN, OUTPUT_LIMIT_PREVIEW_ITEMS),
-        (2000, 10),
-        (1000, 10),
         (1000, 5),
-        (500, 5),
-        (500, 2),
-        (200, 2),
-        (200, 1),
-        (100, 1),
+        (300, 2),
         (50, 1),
         (0, 0),
     )
-    preview: Any = value
-    for string_limit, item_limit in limits:
-        preview = _truncate_value_with_limits(
-            value, depth, string_limit, item_limit
+    first = _truncate_value_with_limits(value, depth, limits[0][0], limits[0][1])
+    if len(json.dumps(first)) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
+        return first
+
+    lo = 1
+    hi = len(limits) - 2  # Exclude (0, 0) guaranteed fallback
+    best: Any = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = _truncate_value_with_limits(
+            value, depth, limits[mid][0], limits[mid][1]
         )
-        if len(json.dumps(preview)) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
-            break
-    return preview
+        if len(json.dumps(candidate)) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
+            best = candidate
+            hi = mid - 1
+        else:
+            lo = mid + 1
+
+    if best is not None:
+        return best
+    return _truncate_value_with_limits(value, depth, 0, 0)
 
 
 def _build_download_meta(output_id: str, total_chars: int) -> dict:
@@ -135,13 +163,40 @@ def get_cached_output(output_id: str) -> Optional[Any]:
         return None
 
 
-def _cache_output(output_id: str, data: Any) -> None:
+def _cache_output(
+    output_id: str, data: Any, *, serialized_bytes: int | None = None
+) -> bool:
+    global _output_cache_total_bytes
+    if serialized_bytes is None:
+        serialized_bytes = len(json.dumps(data, separators=(",", ":")).encode("utf-8"))
+
+    max_bytes = OUTPUT_CACHE_MAX_BYTES
+    if max_bytes > 0 and serialized_bytes > max_bytes:
+        return False
+
     with _output_cache_lock:
         if output_id in _output_cache:
+            _output_cache_total_bytes -= _output_cache_sizes.pop(output_id, 0)
             _output_cache.move_to_end(output_id)
-        elif len(_output_cache) >= OUTPUT_CACHE_MAX_SIZE:
-            _output_cache.popitem(last=False)
+        else:
+            while _output_cache and (
+                len(_output_cache) >= OUTPUT_CACHE_MAX_SIZE
+                or (max_bytes > 0 and _output_cache_total_bytes + serialized_bytes > max_bytes)
+            ):
+                evicted_id, _ = _output_cache.popitem(last=False)
+                _output_cache_total_bytes -= _output_cache_sizes.pop(evicted_id, 0)
+
+        # Also evict if replacing an existing entry grew total bytes past ceiling
+        while _output_cache and max_bytes > 0 and (
+            _output_cache_total_bytes + serialized_bytes > max_bytes
+        ):
+            evicted_id, _ = _output_cache.popitem(last=False)
+            _output_cache_total_bytes -= _output_cache_sizes.pop(evicted_id, 0)
+
         _output_cache[output_id] = data
+        _output_cache_sizes[output_id] = serialized_bytes
+        _output_cache_total_bytes += serialized_bytes
+    return True
 
 
 def _limit_output_response(response: dict) -> dict:
@@ -157,14 +212,25 @@ def _limit_output_response(response: dict) -> dict:
         return response
 
     output_id = _generate_output_id()
-    _cache_output(output_id, structured)
+    cached = _cache_output(
+        output_id,
+        structured,
+        serialized_bytes=len(serialized.encode("utf-8")),
+    )
 
     preview = _truncate_value(structured)
     download_meta = _build_download_meta(output_id, len(serialized))
+    if not cached:
+        download_meta["cached"] = False
 
+    summary_text = (
+        json.dumps(preview, separators=(",", ":"))
+        if _legacy_dual_payload_enabled()
+        else format_tool_content_summary(preview, truncated=True)
+    )
     content = [{
         "type": "text",
-        "text": json.dumps(preview, separators=(",", ":")),
+        "text": summary_text,
     }, {
         "type": "text",
         "text": download_meta["download_hint"],
@@ -233,6 +299,7 @@ __all__ = [
     "McpServer",
     "McpToolError",
     "McpHttpRequestHandler",
+    "ToolErrorResult",
     "MCP_SERVER",
     "MCP_UNSAFE",
     "MCP_EXTENSIONS",

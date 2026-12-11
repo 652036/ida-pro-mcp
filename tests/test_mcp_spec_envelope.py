@@ -87,15 +87,15 @@ class JsonRpcEnvelopeTests(unittest.TestCase):
         assert_schema(body, JSONRPC_RESPONSE_SCHEMA)
         self.assertIn("result", body)
 
-    def test_tools_call_on_unknown_tool_returns_is_error_true(self):
-        # MCP distinguishes protocol errors from tool errors: unknown tool
-        # is a normal response with isError: true.
+    def test_tools_call_on_unknown_tool_returns_method_not_found_error(self):
+        # MCP protocol errors (unknown tool / invalid params) return JSON-RPC
+        # error envelopes (-32601 / -32602) rather than isError: true results.
         _, _, body = self.harness.post_jsonrpc(
             "tools/call", params={"name": "no_such_tool", "arguments": {}}
         )
         assert_schema(body, JSONRPC_RESPONSE_SCHEMA)
-        self.assertIn("result", body)
-        self.assertTrue(body["result"].get("isError"))
+        self.assertIn("error", body)
+        self.assertEqual(body["error"]["code"], -32601)
 
 
 class NotificationEnvelopeTests(unittest.TestCase):

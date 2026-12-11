@@ -96,10 +96,16 @@ class MakeSigForFunctionResult(TypedDict):
     error: NotRequired[str]
 
 
+class XrefSigEntry(TypedDict):
+    xref_addr: str | None
+    signature: str
+    length: int
+
+
 class XrefSigResult(TypedDict):
     query: str
     addr: str | None
-    signatures: list[dict] | None
+    signatures: list[XrefSigEntry] | None
     total_xrefs: NotRequired[int]
     error: NotRequired[str]
 

@@ -1626,7 +1626,10 @@ def xref_query(
 @tool
 @idasync
 def xrefs_to_field(
-    queries: list[StructFieldQuery] | StructFieldQuery,
+    queries: Annotated[
+        list[StructFieldQuery] | StructFieldQuery,
+        "Struct field xref queries ({struct, field}) or list of queries",
+    ],
 ) -> list[StructFieldXrefsResult]:
     """Get cross-references to structure fields"""
     if isinstance(queries, dict):
@@ -2489,6 +2492,22 @@ def insn_query(
 # ============================================================================
 
 
+_DEFAULT_MAX_EXPORT_FUNCS = 100
+
+
+def _get_max_export_funcs() -> int:
+    import os
+
+    raw = os.environ.get("IDA_MCP_MAX_EXPORT_FUNCS", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_EXPORT_FUNCS
+    try:
+        val = int(raw)
+        return val if val > 0 else _DEFAULT_MAX_EXPORT_FUNCS
+    except ValueError:
+        return _DEFAULT_MAX_EXPORT_FUNCS
+
+
 @tool
 @idasync
 def export_funcs(
@@ -2499,6 +2518,12 @@ def export_funcs(
 ) -> ExportFuncsJsonResult | ExportFuncsHeaderResult | ExportFuncsPrototypesResult:
     """Export function data for addresses in json/c_header/prototypes formats."""
     addrs = normalize_list_input(addrs)
+    max_funcs = _get_max_export_funcs()
+    if len(addrs) > max_funcs:
+        raise IDAError(
+            f"Requested {len(addrs)} functions exceeds maximum {max_funcs} "
+            "(configure via IDA_MCP_MAX_EXPORT_FUNCS)"
+        )
     results = []
 
     for addr in addrs:

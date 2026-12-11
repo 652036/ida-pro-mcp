@@ -5,7 +5,7 @@ import os
 import threading
 import time
 import traceback
-from typing import Any, Callable, get_type_hints, get_origin, get_args, Union, TypedDict, TypeAlias, NotRequired, is_typeddict
+from typing import Annotated, Any, Callable, get_type_hints, get_origin, get_args, Union, TypedDict, TypeAlias, NotRequired, is_typeddict
 from types import UnionType
 
 JsonRpcId: TypeAlias = str | int | float | None
@@ -108,6 +108,7 @@ class JsonRpcRegistry:
     def __init__(self):
         self.methods: dict[str, Callable] = {}
         self._cache: dict[Callable, tuple[inspect.Signature, dict, list[str]]] = {}
+        self._typeddict_cache: dict[Any, tuple[dict[str, Any], frozenset[str]]] = {}
         self.redact_exceptions = False
 
     def method(self, func: Callable, name: str | None = None) -> Callable:
@@ -266,112 +267,219 @@ class JsonRpcRegistry:
                     validated_params[param_name] = value
                     continue
 
-                # Has type hint, validate
-                expected_type = hints[param_name]
-
-                # Inline type validation
-                origin = get_origin(expected_type)
-                args = get_args(expected_type)
-
-                # Handle None/null
-                if value is None:
-                    if expected_type is not type(None):
-                        # Check if None is allowed in a Union
-                        if not (origin in (Union, UnionType) and type(None) in args):
-                            raise JsonRpcException(-32602, f"Invalid params: {param_name} cannot be null")
-                    validated_params[param_name] = None
-                    continue
-
-                # Handle Union types (int | str, Optional[int], etc.)
-                if origin in (Union, UnionType):
-                    type_matched = False
-
-                    # HACK: Try to parse str as JSON for non-str unions
-                    # 
-                    # When JSON schema says one field is "object", Claude Code
-                    # (and maybe other MCP clients) can't (or won't) detect
-                    # that the field is actually a dict/list. Instead, they
-                    # treat the field as a string containing JSON object.
-                    #
-                    # To work around this, if the expected type is a Union
-                    # that does not include str, and the provided value is
-                    # a str, we try to parse it as JSON first.
-                    if str not in args and isinstance(value, str):
-                        try:
-                            value = json.loads(value)
-                        except json.JSONDecodeError:
-                            pass
-
-                    for arg_type in args:
-                        if arg_type is type(None):
-                            continue
-
-                        arg_origin = get_origin(arg_type)
-                        check_type = arg_origin if arg_origin is not None else arg_type
-
-                        # TypedDict cannot be used with isinstance - check for dict instead
-                        if is_typeddict(arg_type):
-                            check_type = dict
-
-                        if isinstance(value, check_type):
-                            type_matched = True
-                            break
-
-                    if not type_matched:
-                        raise JsonRpcException(-32602, "Invalid params: expected {} for {}, got {}".format(
-                            " | ".join(
-                                t.__name__ if isinstance(t, type) else str(t)
-                                for t in args
-                            ),
-                            param_name,
-                            type(value).__name__
-                        ))
-                    validated_params[param_name] = value
-                    continue
-
-                # Handle generic types (list[X], dict[K,V])
-                if origin is not None:
-                    if not isinstance(value, origin):
-                        raise JsonRpcException(
-                            -32602,
-                            f"Invalid params: {param_name} expected {origin.__name__}, got {type(value).__name__}"
-                        )
-                    validated_params[param_name] = value
-                    continue
-
-                # Handle TypedDict (must check before basic types)
-                if is_typeddict(expected_type):
-                    if not isinstance(value, dict):
-                        raise JsonRpcException(
-                            -32602,
-                            f"Invalid params: {param_name} expected dict, got {type(value).__name__}"
-                        )
-                    validated_params[param_name] = value
-                    continue
-
-                # Handle Any
-                if expected_type is Any:
-                    validated_params[param_name] = value
-                    continue
-
-                # Handle basic types
-                if isinstance(expected_type, type):
-                    # Allow int -> float conversion
-                    if expected_type is float and isinstance(value, int):
-                        validated_params[param_name] = float(value)
-                        continue
-                    if not isinstance(value, expected_type):
-                        raise JsonRpcException(
-                            -32602,
-                            f"Invalid params: {param_name} expected {expected_type.__name__}, got {type(value).__name__}"
-                        )
-                    validated_params[param_name] = value
-                    continue
+                validated_params[param_name] = self._validate_value(
+                    value, hints[param_name], param_name
+                )
 
             return func(**validated_params)
 
         else:
             raise JsonRpcException(-32602, "Invalid params: must be array or object")
+
+    def _get_typeddict_spec(self, td_type: Any) -> tuple[dict[str, Any], frozenset[str]]:
+        cached = self._typeddict_cache.get(td_type)
+        if cached is not None:
+            return cached
+        origin = get_origin(td_type)
+        base_td = origin if origin is not None and is_typeddict(origin) else td_type
+        hints = get_type_hints(base_td, include_extras=True)
+        if origin is not None and is_typeddict(origin):
+            type_params = getattr(origin, "__parameters__", ())
+            type_args = get_args(td_type)
+            mapping = dict(zip(type_params, type_args))
+            if mapping:
+                hints = {k: self._substitute_typevars(v, mapping) for k, v in hints.items()}
+        required_keys = frozenset(getattr(base_td, "__required_keys__", set(hints.keys())))
+        spec = (hints, required_keys)
+        self._typeddict_cache[td_type] = spec
+        return spec
+
+    @classmethod
+    def _substitute_typevars(cls, tp: Any, mapping: dict[Any, Any]) -> Any:
+        if tp in mapping:
+            return mapping[tp]
+        origin = get_origin(tp)
+        if origin is None:
+            return tp
+        args = get_args(tp)
+        if not args:
+            return tp
+        new_args = tuple(cls._substitute_typevars(a, mapping) for a in args)
+        if new_args == args:
+            return tp
+        if origin is UnionType:
+            res = new_args[0]
+            for item in new_args[1:]:
+                res = res | item
+            return res
+        try:
+            return origin[new_args if len(new_args) > 1 else new_args[0]]
+        except TypeError:
+            return tp
+
+    @staticmethod
+    def _format_type_name(tp: Any) -> str:
+        if isinstance(tp, type):
+            return tp.__name__
+        return str(tp)
+
+    def _validate_value(self, value: Any, expected_type: Any, path: str) -> Any:
+        if expected_type is Any:
+            return value
+
+        origin = get_origin(expected_type)
+        args = get_args(expected_type)
+
+        # Unwrap Annotated[T, ...] and NotRequired[T]
+        if origin is Annotated and args:
+            return self._validate_value(value, args[0], path)
+        if origin is NotRequired and args:
+            return self._validate_value(value, args[0], path)
+
+        # Handle None/null
+        if value is None:
+            if expected_type is type(None):
+                return None
+            if origin in (Union, UnionType) and type(None) in args:
+                return None
+            raise JsonRpcException(-32602, f"Invalid params: {path} cannot be null")
+
+        # Handle Union types (int | str, Optional[int], etc.)
+        if origin in (Union, UnionType):
+            # HACK: Try to parse str as JSON for non-str unions
+            #
+            # When JSON schema says one field is "object", Claude Code
+            # (and maybe other MCP clients) can't (or won't) detect
+            # that the field is actually a dict/list. Instead, they
+            # treat the field as a string containing JSON object.
+            #
+            # To work around this, if the expected type is a Union
+            # that does not include str, and the provided value is
+            # a str, we try to parse it as JSON first.
+            has_str = any(
+                (get_args(t)[0] if get_origin(t) is Annotated else t) is str
+                for t in args
+            )
+            if not has_str and isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except json.JSONDecodeError:
+                    pass
+
+            for arg_type in args:
+                if arg_type is type(None):
+                    continue
+                try:
+                    return self._validate_value(value, arg_type, path)
+                except JsonRpcException:
+                    continue
+
+            raise JsonRpcException(
+                -32602,
+                "Invalid params: expected {} for {}, got {}".format(
+                    " | ".join(self._format_type_name(t) for t in args),
+                    path,
+                    type(value).__name__,
+                ),
+            )
+
+        # Handle TypedDict (plain or parameterized generic TypedDict)
+        if is_typeddict(expected_type) or (origin is not None and is_typeddict(origin)):
+            if not isinstance(value, dict):
+                raise JsonRpcException(
+                    -32602,
+                    f"Invalid params: {path} expected dict, got {type(value).__name__}",
+                )
+            td_hints, required_keys = self._get_typeddict_spec(expected_type)
+            missing = required_keys - set(value.keys())
+            if missing:
+                raise JsonRpcException(
+                    -32602,
+                    f"Invalid params: {path} missing required keys: {sorted(missing)}",
+                )
+            extra = set(value.keys()) - set(td_hints.keys())
+            if extra:
+                raise JsonRpcException(
+                    -32602,
+                    f"Invalid params: {path} unexpected keys: {sorted(extra)}",
+                )
+            validated_dict = {}
+            for k, v in value.items():
+                validated_dict[k] = self._validate_value(v, td_hints[k], f"{path}.{k}")
+            return validated_dict
+
+        # Handle generic list[T]
+        if origin is list:
+            if not isinstance(value, list):
+                raise JsonRpcException(
+                    -32602,
+                    f"Invalid params: {path} expected list, got {type(value).__name__}",
+                )
+            if args:
+                item_type = args[0]
+                return [
+                    self._validate_value(item, item_type, f"{path}[{idx}]")
+                    for idx, item in enumerate(value)
+                ]
+            return value
+
+        # Handle generic dict[K, V]
+        if origin is dict:
+            if not isinstance(value, dict):
+                raise JsonRpcException(
+                    -32602,
+                    f"Invalid params: {path} expected dict, got {type(value).__name__}",
+                )
+            if len(args) == 2:
+                key_type, val_type = args
+                validated_map = {}
+                for k, v in value.items():
+                    vk = self._validate_value(k, key_type, f"{path}.<key>")
+                    vv = self._validate_value(v, val_type, f"{path}[{k!r}]")
+                    validated_map[vk] = vv
+                return validated_map
+            return value
+
+        # Handle other generic container types
+        if origin is not None:
+            if not isinstance(value, origin):
+                raise JsonRpcException(
+                    -32602,
+                    f"Invalid params: {path} expected {origin.__name__}, got {type(value).__name__}",
+                )
+            return value
+
+        # Handle basic types
+        if isinstance(expected_type, type):
+            if expected_type is bool:
+                if not isinstance(value, bool):
+                    raise JsonRpcException(
+                        -32602,
+                        f"Invalid params: {path} expected bool, got {type(value).__name__}",
+                    )
+                return value
+            if expected_type is int:
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise JsonRpcException(
+                        -32602,
+                        f"Invalid params: {path} expected int, got {type(value).__name__}",
+                    )
+                return value
+            if expected_type is float:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise JsonRpcException(
+                        -32602,
+                        f"Invalid params: {path} expected float, got {type(value).__name__}",
+                    )
+                return float(value)
+            if not isinstance(value, expected_type):
+                raise JsonRpcException(
+                    -32602,
+                    f"Invalid params: {path} expected {expected_type.__name__}, got {type(value).__name__}",
+                )
+            return value
+
+        return value
 
     def _error(self, request_id: JsonRpcId, code: int, message: str, data: Any = None) -> JsonRpcResponse | None:
         error: JsonRpcError = {

@@ -626,6 +626,20 @@ def parse_address(addr: str | int) -> int:
         raise IDAError(f"Failed to parse address (missing 0x prefix): {addr}")
 
 
+def _env_int_util(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+DEFAULT_MAX_PAGE_SIZE = 5000
+
+
 def read_bytes_bss_safe(ea: int, size: int) -> bytes:
     """Read `size` bytes starting at `ea`, substituting 0 for unloaded bytes.
 
@@ -634,6 +648,32 @@ def read_bytes_bss_safe(ea: int, size: int) -> bytes:
     that here so reads of globals in .bss return the real zero-initialized
     value instead of 0xff garbage.
     """
+    if size <= 0:
+        return b""
+
+    get_bytes_fn = getattr(ida_bytes, "get_bytes", None)
+    if callable(get_bytes_fn):
+        # In IDA, get_bytes(ea, size) without GMB_READALL returns bytes only
+        # when all bytes in [ea, ea + size) are loaded, and None otherwise.
+        raw = get_bytes_fn(ea, size)
+        if isinstance(raw, (bytes, bytearray)) and len(raw) == size:
+            return bytes(raw)
+
+        # Fallback for partially loaded / BSS-spanning ranges: bulk read with
+        # GMB_READALL when available, then zero out only unloaded offsets.
+        gmb_readall = getattr(ida_bytes, "GMB_READALL", None)
+        if gmb_readall is not None:
+            try:
+                raw_all = get_bytes_fn(ea, size, gmb_readall)
+            except TypeError:
+                raw_all = None
+            if isinstance(raw_all, (bytes, bytearray)) and len(raw_all) == size:
+                out = bytearray(raw_all)
+                for i in range(size):
+                    if not ida_bytes.is_loaded(ea + i):
+                        out[i] = 0
+                return bytes(out)
+
     out = bytearray(size)
     for i in range(size):
         if ida_bytes.is_loaded(ea + i):
@@ -911,8 +951,13 @@ def get_type_by_name(type_name: str) -> ida_typeinf.tinfo_t:
 
 
 def paginate(data: list[T], offset: int, count: int) -> Page[T]:
-    if count == 0:
-        count = len(data)
+    max_page_size = _env_int_util("IDA_MCP_MAX_PAGE_SIZE", DEFAULT_MAX_PAGE_SIZE)
+    if offset < 0:
+        offset = 0
+    if count <= 0:
+        count = min(max(0, len(data) - offset), max_page_size)
+    else:
+        count = min(count, max_page_size)
     next_offset = offset + count
     if next_offset >= len(data):
         next_offset = None

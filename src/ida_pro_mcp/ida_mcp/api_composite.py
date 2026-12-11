@@ -448,6 +448,11 @@ def analyze_component(
 _VALID_ACTIONS = frozenset({"rename_func", "set_type", "set_comment"})
 
 
+class DiffBeforeAfterActionArgs(TypedDict, total=False):
+    name: str
+    type: str
+    comment: str
+
 
 @tool
 @unsafe
@@ -456,7 +461,7 @@ _VALID_ACTIONS = frozenset({"rename_func", "set_type", "set_comment"})
 def diff_before_after(
     addr: Annotated[str, "Function address"],
     action: Annotated[str, "Action: 'rename_func', 'set_type', 'set_comment'"],
-    action_args: Annotated[dict, "Arguments for the action"],
+    action_args: Annotated[DiffBeforeAfterActionArgs, "Arguments for the action"],
 ) -> DiffBeforeAfterResult:
     """Rename a function, set its type, or add a comment, and immediately see the
     before/after decompilation side by side. Use this instead of calling rename

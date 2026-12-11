@@ -1,3 +1,5 @@
+import heapq
+import itertools
 import logging
 import queue
 import functools
@@ -5,6 +7,7 @@ import os
 import sys
 import threading
 import time
+from typing import Callable
 import idaapi
 import ida_kernwin
 import idc
@@ -48,9 +51,77 @@ _PUMP_WAIT_SLACK_SEC = 30.0
 
 # Thread-local: while a synchronized tool body is running, holds the monotonic
 # deadline (or None if no timeout). Tools can read this to self-monitor and
-# return partial results gracefully — useful when sync.py's Timer-fired
+# return partial results gracefully — useful when sync.py's watchdog-fired
 # set_cancelled mechanism races with GIL contention on tight loops.
 _deadline_state = threading.local()
+
+
+class _WatchdogToken:
+    __slots__ = ("cancelled", "callback")
+
+    def __init__(self, callback: Callable[[], None]):
+        self.cancelled = False
+        self.callback = callback
+
+
+class _DeadlineWatchdog:
+    """Single shared daemon thread firing native cancel callbacks at deadlines."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._heap: list[tuple[float, int, _WatchdogToken]] = []
+        self._seq = itertools.count()
+        self._started = False
+
+    def _ensure_started_locked(self) -> None:
+        if not self._started:
+            self._started = True
+            t = threading.Thread(
+                target=self._run,
+                name="ida-mcp-watchdog",
+                daemon=True,
+            )
+            t.start()
+
+    def schedule(self, deadline: float, callback: Callable[[], None]) -> _WatchdogToken:
+        token = _WatchdogToken(callback)
+        with self._cond:
+            self._ensure_started_locked()
+            prev_earliest = self._heap[0][0] if self._heap else None
+            heapq.heappush(self._heap, (deadline, next(self._seq), token))
+            if prev_earliest is None or deadline < prev_earliest:
+                self._cond.notify()
+        return token
+
+    @staticmethod
+    def cancel(token: _WatchdogToken) -> None:
+        token.cancelled = True
+
+    def _run(self) -> None:
+        while True:
+            callback: Callable[[], None] | None = None
+            with self._cond:
+                while self._heap and self._heap[0][2].cancelled:
+                    heapq.heappop(self._heap)
+                if not self._heap:
+                    self._cond.wait()
+                    continue
+                next_deadline, _, token = self._heap[0]
+                remaining = next_deadline - time.monotonic()
+                if remaining > 0:
+                    self._cond.wait(timeout=remaining)
+                    continue
+                heapq.heappop(self._heap)
+                if not token.cancelled:
+                    callback = token.callback
+            if callback is not None:
+                try:
+                    callback()
+                except Exception:
+                    logger.debug("Watchdog callback error", exc_info=True)
+
+
+_WATCHDOG = _DeadlineWatchdog()
 
 
 def get_tool_deadline() -> float | None:
@@ -199,50 +270,67 @@ def sync_wrapper(
             deadline = time.monotonic() + timeout if timeout > 0 else None
 
             # Native cancellation: clear any stale flag and schedule a
-            # set_cancelled() at the deadline. Many IDA SDK calls
-            # (ida_search.find_*, ida_bytes.find_bytes/bin_search,
+            # set_cancelled() at the deadline on the shared watchdog thread.
+            # Many IDA SDK calls (ida_search.find_*, ida_bytes.find_bytes/bin_search,
             # ida_hexrays.decompile*, ida_strlist.build_strlist,
             # ida_auto.auto_wait) poll user_cancelled() and bail with
             # BADADDR / MERR_CANCELED within one poll cycle, freeing the
             # main thread instead of running to natural completion.
-            # set_cancelled() is THREAD_SAFE so firing it from a Timer
+            # set_cancelled() is THREAD_SAFE so firing it from the watchdog
             # thread is safe.
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError("Request was cancelled")
+
             ida_kernwin.clr_cancelled()
             cancel_fired_at: list[float | None] = [None]
-            native_timer: threading.Timer | None = None
+            watchdog_token: _WatchdogToken | None = None
             if deadline is not None:
                 def _fire_native_cancel():
                     cancel_fired_at[0] = time.monotonic()
                     ida_kernwin.set_cancelled()
-                native_timer = threading.Timer(timeout, _fire_native_cancel)
-                native_timer.daemon = True
-                native_timer.start()
 
-            def profilefunc(frame, event, arg):
-                # Check request-level cancellation first (higher priority)
-                if cancel_event is not None and cancel_event.is_set():
-                    raise CancelledError("Request was cancelled")
-                # If native cancel just fired, give the tool a short grace
-                # period to format a partial response rather than racing the
-                # IDASyncError. Beyond that we still raise to bound the
-                # response time.
-                fired_at = cancel_fired_at[0]
-                if fired_at is not None and time.monotonic() < fired_at + 5.0:
-                    return
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise IDASyncError(f"Tool timed out after {timeout:.2f}s")
+                watchdog_token = _WATCHDOG.schedule(deadline, _fire_native_cancel)
+
+            # Avoid per-frame sys.setprofile overhead on fast tool calls.
+            # Only arm active frame profiling when explicitly requested or when
+            # a short timeout (<= 1.0s) requires sub-second Python-loop checks.
+            use_profile = (
+                (deadline is not None and timeout <= 1.0)
+                or os.getenv("IDA_MCP_SYNC_PROFILE", "").strip().lower() in ("1", "true", "yes", "on")
+            )
+
+            old_profile = None
+            if use_profile:
+                def profilefunc(frame, event, arg):
+                    # Check request-level cancellation first (higher priority)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CancelledError("Request was cancelled")
+                    # If native cancel just fired, give the tool a short grace
+                    # period to format a partial response rather than racing the
+                    # IDASyncError. Beyond that we still raise to bound the
+                    # response time.
+                    fired_at = cancel_fired_at[0]
+                    if fired_at is not None and time.monotonic() < fired_at + 5.0:
+                        return
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise IDASyncError(f"Tool timed out after {timeout:.2f}s")
+
+                old_profile = sys.getprofile()
+                sys.setprofile(profilefunc)
 
             # Expose the deadline so tool bodies can self-monitor and
-            # return partial results gracefully (independent of the Timer).
+            # return partial results gracefully (independent of the watchdog).
             _deadline_state.deadline = deadline
-            old_profile = sys.getprofile()
-            sys.setprofile(profilefunc)
             try:
-                return ff()
+                result = ff()
+                if cancel_event is not None and cancel_event.is_set():
+                    raise CancelledError("Request was cancelled")
+                return result
             finally:
-                sys.setprofile(old_profile)
-                if native_timer is not None:
-                    native_timer.cancel()
+                if use_profile:
+                    sys.setprofile(old_profile)
+                if watchdog_token is not None:
+                    _WATCHDOG.cancel(watchdog_token)
                 # Sticky flag: clear unconditionally so the next tool starts
                 # with a clean state. Without this, every subsequent
                 # user_cancelled() returns True forever.

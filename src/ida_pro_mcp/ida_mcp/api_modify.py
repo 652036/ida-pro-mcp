@@ -167,7 +167,12 @@ _COMMENT_CFUNC_CACHE_MAX = 8
 
 @tool
 @idasync
-def set_comments(items: list[CommentOp] | CommentOp) -> list[CommentResult]:
+def set_comments(
+    items: Annotated[
+        list[CommentOp] | CommentOp,
+        "Comment operations ({addr, comment}) or list of operations",
+    ],
+) -> list[CommentResult]:
     """Set comments at addresses (both disassembly and decompiler views)"""
     if isinstance(items, dict):
         items = [items]
@@ -304,7 +309,10 @@ def set_comments(items: list[CommentOp] | CommentOp) -> list[CommentResult]:
 @tool
 @idasync
 def append_comments(
-    items: list[CommentAppendOp] | CommentAppendOp,
+    items: Annotated[
+        list[CommentAppendOp] | CommentAppendOp,
+        "Comment append operations ({addr, comment, repeatable, dedupe})",
+    ],
 ) -> list[AppendCommentResult]:
     """Append comments at addresses, deduping exact text by default."""
     if isinstance(items, dict):
@@ -385,7 +393,12 @@ def _append_comment_text(current: str, new_text: str, *, dedupe: bool) -> tuple[
 
 @tool
 @idasync
-def patch_asm(items: list[AsmPatchOp] | AsmPatchOp) -> list[PatchAsmResult]:
+def patch_asm(
+    items: Annotated[
+        list[AsmPatchOp] | AsmPatchOp,
+        "Assembly patch operations ({addr, asm}) or list of operations",
+    ],
+) -> list[PatchAsmResult]:
     """Patch assembly instructions at addresses"""
     if isinstance(items, dict):
         items = [items]
@@ -1006,7 +1019,12 @@ def rename(
 
 @tool
 @idasync
-def define_func(items: list[DefineOp] | DefineOp) -> list[DefineResult]:
+def define_func(
+    items: Annotated[
+        list[DefineOp] | DefineOp,
+        "Function definition operations ({addr, end}) or list of operations",
+    ],
+) -> list[DefineResult]:
     """Define functions; IDA infers bounds unless end is provided."""
     if isinstance(items, dict):
         items = [items]
@@ -1058,7 +1076,12 @@ def define_func(items: list[DefineOp] | DefineOp) -> list[DefineResult]:
 
 @tool
 @idasync
-def define_code(items: list[DefineOp] | DefineOp) -> list[DefineResult]:
+def define_code(
+    items: Annotated[
+        list[DefineOp] | DefineOp,
+        "Code definition operations ({addr}) or list of operations",
+    ],
+) -> list[DefineResult]:
     """Convert bytes to code instruction(s) at address(es)."""
     if isinstance(items, dict):
         items = [items]
@@ -1090,7 +1113,12 @@ def define_code(items: list[DefineOp] | DefineOp) -> list[DefineResult]:
 
 @tool
 @idasync
-def undefine(items: list[UndefineOp] | UndefineOp) -> list[DefineResult]:
+def undefine(
+    items: Annotated[
+        list[UndefineOp] | UndefineOp,
+        "Undefine operations ({addr, end, size}) or list of operations",
+    ],
+) -> list[DefineResult]:
     """Undefine item(s) at address(es), converting back to raw bytes."""
     if isinstance(items, dict):
         items = [items]
@@ -1153,14 +1181,26 @@ class ForceRecompileResult(TypedDict, total=False):
     error: str
 
 
+class ForceRecompileSummary(TypedDict):
+    total: int
+    ok: int
+    failed: int
+    all: bool
+
+
+class ForceRecompileBatchResult(TypedDict):
+    summary: ForceRecompileSummary
+    results: list[ForceRecompileResult]
+
+
 @tool
 @idasync
 def force_recompile(
     items: Annotated[
-        list[ForceRecompileOp] | ForceRecompileOp,
+        list[ForceRecompileOp] | ForceRecompileOp | None,
         "List of {addr: function-entry-EA} ops, or a single op. Omit / pass empty list to recompile every function.",
     ] = None,
-) -> dict:
+) -> ForceRecompileBatchResult:
     """Invalidate the Hex-Rays decompile cache for one or more functions.
 
     Use after `set_type`, `rename` (especially of locals), `set_op_type`, or

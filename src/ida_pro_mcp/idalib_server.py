@@ -20,6 +20,7 @@ from ida_pro_mcp.ida_mcp.http import IdaMcpHttpRequestHandler
 from ida_pro_mcp.ida_mcp.mainthread import get_pump
 from ida_pro_mcp.ida_mcp.profile import apply_profile, load_profile
 from ida_pro_mcp.ida_mcp.rpc import (
+    ToolErrorResult,
     configured_download_base_url,
     set_download_base_url,
     tool,
@@ -159,9 +160,9 @@ def idb_open(
             ),
         }
     except (FileNotFoundError, RuntimeError, ValueError) as e:
-        return {"error": str(e)}
+        return ToolErrorResult({"error": str(e)})
     except Exception as e:
-        return {"error": f"Unexpected error: {e}"}
+        return ToolErrorResult({"error": f"Unexpected error: {e}"})
 
 
 @tool
@@ -173,7 +174,7 @@ def idb_list() -> IdalibListResult:
         sessions = manager.list_sessions()
         return {"sessions": sessions, "count": len(sessions)}
     except Exception as e:
-        return {"error": f"Failed to list sessions: {e}"}
+        return ToolErrorResult({"error": f"Failed to list sessions: {e}"})
 
 
 def _install_dispatch_hook() -> None:
