@@ -6,6 +6,7 @@ import ida_lines
 import ida_funcs
 import idaapi
 import idautils
+import idc
 import ida_typeinf
 import ida_nalt
 import ida_bytes
@@ -25,13 +26,16 @@ from .utils import (
     get_prototype,
     paginate,
     pattern_filter,
+    compile_pattern_matcher,
     get_stack_frame_variables_internal,
     decompile_function_safe,
+    decompile_function_with_cfunc,
     compact_whitespace,
     get_assembly_lines,
     get_all_xrefs,
     get_all_comments,
     Function,
+    String,
     get_callers,
     get_callees,
     extract_function_strings,
@@ -720,6 +724,74 @@ def _collect_callers_for_function(func: ida_funcs.func_t) -> list[dict]:
     return list(callers.values())
 
 
+def _scan_function_items(
+    func: ida_funcs.func_t,
+) -> tuple[int, list[dict], list[String], list[dict]]:
+    """Single FuncItems pass gathering instruction count, callees, strings, and constants."""
+    instruction_count = 0
+    callees: dict[int, dict] = {}
+    strings: list[String] = []
+    seen_string_targets: dict[int, String | None] = {}
+    constants: list[dict] = []
+    insn = idaapi.insn_t()
+
+    for item_ea in idautils.FuncItems(func.start_ea):
+        instruction_count += 1
+
+        for target in idautils.CodeRefsFrom(item_ea, 0):
+            callee = idaapi.get_func(target)
+            if not callee:
+                continue
+            callee_start = callee.start_ea
+            if callee_start in callees:
+                continue
+            callees[callee_start] = {
+                "addr": hex(callee_start),
+                "name": ida_funcs.get_func_name(callee_start) or "<unnamed>",
+            }
+
+        for xref in idautils.XrefsFrom(item_ea, 0):
+            if xref.iscode:
+                continue
+            target_ea = xref.to
+            if target_ea in seen_string_targets:
+                cached = seen_string_targets[target_ea]
+                if cached is not None:
+                    strings.append(cached.copy())
+                continue
+            str_type = ida_nalt.get_str_type(target_ea)
+            if str_type != ida_nalt.STRTYPE_C:
+                seen_string_targets[target_ea] = None
+                continue
+            entry: String | None = None
+            try:
+                str_content = idc.get_strlit_contents(target_ea)
+                if str_content:
+                    entry = String(
+                        addr=hex(target_ea),
+                        length=len(str_content),
+                        string=str_content.decode("utf-8", errors="replace"),
+                    )
+            except Exception:
+                entry = None
+            seen_string_targets[target_ea] = entry
+            if entry is not None:
+                strings.append(entry.copy())
+
+        if idaapi.decode_insn(insn, item_ea) > 0:
+            for op in insn.ops:
+                if op.type == idaapi.o_imm:
+                    constants.append(
+                        {
+                            "addr": hex(item_ea),
+                            "value": hex(op.value),
+                            "decimal": op.value,
+                        }
+                    )
+
+    return instruction_count, list(callees.values()), strings, constants
+
+
 def _profile_function(
     start_ea: int,
     include_lists: bool,
@@ -734,12 +806,9 @@ def _profile_function(
     size_int = func.end_ea - func.start_ea
     has_type = ida_nalt.get_tinfo(ida_typeinf.tinfo_t(), func.start_ea)
 
-    instruction_count = sum(1 for _ in idautils.FuncItems(func.start_ea))
+    instruction_count, callees, strings, constants = _scan_function_items(func)
     basic_block_count = sum(1 for _ in idaapi.FlowChart(func))
     callers = _collect_callers_for_function(func)
-    callees = _collect_callees_for_function(func)
-    strings = extract_function_strings(func.start_ea)
-    constants = extract_function_constants(func.start_ea)
 
     out = {
         "addr": hex(func.start_ea),
@@ -858,7 +927,9 @@ def decompile(
 
     try:
         start = parse_address(addr)
-        code, err = decompile_function_safe(start, include_addresses=include_addresses)
+        code, cfunc, err = decompile_function_with_cfunc(
+            start, include_addresses=include_addresses
+        )
         if code is None:
             return {
                 "addr": addr,
@@ -881,15 +952,10 @@ def decompile(
         }
 
         # Refs only on the first page to keep later pages under the RPC size envelope.
-        if offset == 0:
+        if offset == 0 and cfunc is not None:
             try:
-                import ida_hexrays
-
-                if ida_hexrays.init_hexrays_plugin():
-                    cfunc = ida_hexrays.decompile(start)
-                    if cfunc:
-                        refs = _collect_decompile_refs(cfunc)
-                        _attach_decompile_refs(result, refs)
+                refs = _collect_decompile_refs(cfunc)
+                _attach_decompile_refs(result, refs)
             except Exception:
                 pass
         return result
@@ -1081,8 +1147,11 @@ def func_profile(
         max_items = _clamp_int(query.get("max_items", 25), 25, 0, 1000)
         include_prototype = bool(query.get("include_prototype", False))
 
+        matcher = compile_pattern_matcher(filter_pattern) if filter_pattern else None
+
         # Resolve candidate function starts.
-        candidates: list[dict] = []
+        page_eas: list[int]
+        next_offset: int | None
         if q not in ("", "*"):
             start_ea, err = _resolve_function_start(q)
             if err is not None or start_ea is None:
@@ -1096,47 +1165,65 @@ def func_profile(
                 )
                 continue
             fn = idaapi.get_func(start_ea)
+            single_eas: list[int] = []
             if fn:
-                candidates.append(
-                    {
-                        "start_ea": fn.start_ea,
-                        "addr": hex(fn.start_ea),
-                        "name": ida_funcs.get_func_name(fn.start_ea) or "<unnamed>",
-                        "size_int": fn.end_ea - fn.start_ea,
-                        "size": hex(fn.end_ea - fn.start_ea),
-                    }
-                )
-        else:
+                if matcher is None:
+                    single_eas.append(fn.start_ea)
+                else:
+                    name = ida_funcs.get_func_name(fn.start_ea) or "<unnamed>"
+                    if matcher(name):
+                        single_eas.append(fn.start_ea)
+            page = paginate(single_eas, offset, count)
+            page_eas = page["data"]
+            next_offset = page["next_offset"]
+        elif sort_by not in ("name", "size") and not descending and count > 0:
+            # idautils.Functions() yields function starts in ascending address order;
+            # stop once we have enough matches to populate the page and compute next_offset.
+            stop_at = offset + count + 1
+            matched_eas: list[int] = []
             for start_ea in idautils.Functions():
                 fn = idaapi.get_func(start_ea)
                 if not fn:
                     continue
-                candidates.append(
-                    {
-                        "start_ea": fn.start_ea,
-                        "addr": hex(fn.start_ea),
-                        "name": ida_funcs.get_func_name(fn.start_ea) or "<unnamed>",
-                        "size_int": fn.end_ea - fn.start_ea,
-                        "size": hex(fn.end_ea - fn.start_ea),
-                    }
-                )
-
-        if filter_pattern:
-            candidates = pattern_filter(candidates, filter_pattern, "name")
-
-        if sort_by == "name":
-            candidates.sort(key=lambda f: f["name"].lower(), reverse=descending)
-        elif sort_by == "size":
-            candidates.sort(key=lambda f: f["size_int"], reverse=descending)
+                if matcher is not None:
+                    name = ida_funcs.get_func_name(fn.start_ea) or "<unnamed>"
+                    if not matcher(name):
+                        continue
+                matched_eas.append(fn.start_ea)
+                if len(matched_eas) >= stop_at:
+                    break
+            page = paginate(matched_eas, offset, count)
+            page_eas = page["data"]
+            next_offset = page["next_offset"]
         else:
-            candidates.sort(key=lambda f: f["start_ea"], reverse=descending)
+            keyed: list[tuple[Any, int]] = []
+            for start_ea in idautils.Functions():
+                fn = idaapi.get_func(start_ea)
+                if not fn:
+                    continue
+                name = ""
+                if matcher is not None or sort_by == "name":
+                    name = ida_funcs.get_func_name(fn.start_ea) or "<unnamed>"
+                    if matcher is not None and not matcher(name):
+                        continue
+                if sort_by == "name":
+                    sort_key: Any = name.lower()
+                elif sort_by == "size":
+                    sort_key = fn.end_ea - fn.start_ea
+                else:
+                    sort_key = fn.start_ea
+                keyed.append((sort_key, fn.start_ea))
 
-        page = paginate(candidates, offset, count)
+            keyed.sort(key=lambda item: item[0], reverse=descending)
+            page = paginate(keyed, offset, count)
+            page_eas = [ea for _sort_key, ea in page["data"]]
+            next_offset = page["next_offset"]
+
         profiled: list[dict] = []
-        for item in page["data"]:
+        for ea in page_eas:
             profiled.append(
                 _profile_function(
-                    int(item["start_ea"]),
+                    int(ea),
                     include_lists=include_lists,
                     max_items=max_items,
                     include_prototype=include_prototype,
@@ -1150,7 +1237,7 @@ def func_profile(
             {
                 "target": q,
                 "data": profiled,
-                "next_offset": page["next_offset"],
+                "next_offset": next_offset,
                 "error": None,
             }
         )

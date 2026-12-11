@@ -479,28 +479,28 @@ def search_structs(
     """Search local structs/unions by name pattern."""
     results = []
     limit = compat.get_ordinal_limit()
+    filter_lower = filter.lower()
 
     for ordinal in range(1, limit):
         tif = ida_typeinf.tinfo_t()
         if tif.get_numbered_type(None, ordinal):
             type_name: str = tif.get_type_name()
-            if type_name and filter.lower() in type_name.lower():
+            if type_name and filter_lower in type_name.lower():
                 if tif.is_udt():
                     udt_data = ida_typeinf.udt_type_data_t()
-                    cardinality = 0
                     if tif.get_udt_details(udt_data):
                         cardinality = udt_data.size()
+                        is_union = udt_data.is_union
+                    else:
+                        cardinality = 0
+                        is_union = False
 
                     results.append(
                         {
                             "name": type_name,
                             "size": tif.get_size(),
                             "cardinality": cardinality,
-                            "is_union": (
-                                udt_data.is_union
-                                if tif.get_udt_details(udt_data)
-                                else False
-                            ),
+                            "is_union": is_union,
                             "ordinal": ordinal,
                         }
                     )
@@ -579,12 +579,17 @@ def type_query(
         name = tif.get_type_name()
         if not name:
             continue
+        try:
+            is_udt = bool(tif.is_udt())
+        except Exception:
+            is_udt = False
         catalog.append(
             {
                 "ordinal": ordinal,
                 "name": name,
                 "size": tif.get_size(),
                 "kind": _type_kind(tif),
+                "_is_udt": is_udt,
                 "_tif": tif,
             }
         )
@@ -615,7 +620,12 @@ def type_query(
             tif = row.get("_tif")
             if not isinstance(tif, ida_typeinf.tinfo_t):
                 continue
-            if not _type_matches_kind(kind, tif):
+            if kind == "any":
+                pass
+            elif kind == "udt":
+                if not row.get("_is_udt"):
+                    continue
+            elif row.get("kind") != kind:
                 continue
             filtered.append(row)
 
@@ -629,8 +639,11 @@ def type_query(
         else:
             filtered.sort(key=lambda r: str(r.get("name", "")).lower(), reverse=descending)
 
+        total = len(filtered)
+        page = paginate(filtered, offset, count)
+
         output_rows: list[dict] = []
-        for row in filtered:
+        for row in page["data"]:
             tif = row["_tif"]
             out = {
                 "ordinal": row["ordinal"],
@@ -642,39 +655,41 @@ def type_query(
             if include_decl:
                 out["declaration"] = str(tif)
 
+            udt = None
+            if (include_members or include_relationships) and row.get("_is_udt"):
+                candidate_udt = ida_typeinf.udt_type_data_t()
+                if tif.get_udt_details(candidate_udt):
+                    udt = candidate_udt
+
             if include_members:
                 members = []
                 member_count = 0
                 members_truncated = False
-                if tif.is_udt():
-                    udt = ida_typeinf.udt_type_data_t()
-                    if tif.get_udt_details(udt):
-                        member_count = len(udt)
-                        for idx, member in enumerate(udt):
-                            if idx >= max_members:
-                                members_truncated = True
-                                break
-                            members.append(
-                                {
-                                    "name": member.name,
-                                    "offset": hex(member.begin() // 8),
-                                    "size": member.type.get_size(),
-                                    "type": member.type._print(),
-                                }
-                            )
+                if udt is not None:
+                    member_count = len(udt)
+                    for idx, member in enumerate(udt):
+                        if idx >= max_members:
+                            members_truncated = True
+                            break
+                        members.append(
+                            {
+                                "name": member.name,
+                                "offset": hex(member.begin() // 8),
+                                "size": member.type.get_size(),
+                                "type": member.type._print(),
+                            }
+                        )
                 out["member_count"] = member_count
                 out["members"] = members
                 out["members_truncated"] = members_truncated
 
             if include_relationships:
                 related: set[str] = set()
-                if tif.is_udt():
-                    udt = ida_typeinf.udt_type_data_t()
-                    if tif.get_udt_details(udt):
-                        for member in udt:
-                            rel_name = member.type.get_type_name() or str(member.type)
-                            if rel_name:
-                                related.add(rel_name)
+                if udt is not None:
+                    for member in udt:
+                        rel_name = member.type.get_type_name() or str(member.type)
+                        if rel_name:
+                            related.add(rel_name)
                 if tif.is_ptr():
                     pointed = ida_typeinf.tinfo_t()
                     try:
@@ -692,13 +707,12 @@ def type_query(
 
             output_rows.append(out)
 
-        page = paginate(output_rows, offset, count)
         results.append(
             {
                 "kind": kind,
-                "data": page["data"],
+                "data": output_rows,
                 "next_offset": page["next_offset"],
-                "total": len(output_rows),
+                "total": total,
             }
         )
 

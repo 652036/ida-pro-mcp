@@ -1455,5 +1455,544 @@ class QueryAnalysisAndCompositeTests(unittest.TestCase):
             self.assertEqual(comp["string_usage"], {"abc": ["fn_1000", "fn_2000"]})
 
 
+class RedundantPassAndPaginationTests(unittest.TestCase):
+    def test_decompile_single_hexrays_call_attaches_refs_and_handles_errors(self):
+        with _mocked_ida_env() as stubs:
+            stubs["ida_hexrays"].MERR_LICENSE = -1
+            stubs["ida_hexrays"].hexrays_failure_t = lambda: types.SimpleNamespace(
+                code=0, str="", errea=stubs["idaapi"].BADADDR
+            )
+            stubs["ida_hexrays"].ctree_item_t = type(
+                "ctree_item_t", (), {"dstr": lambda self: "0x401000: return 1;"}
+            )
+            stubs["ida_hexrays"].init_hexrays_plugin = lambda: True
+
+            decompile_calls = 0
+            hexrays_direct_calls = 0
+
+            fake_cfunc = types.SimpleNamespace(
+                body="fake_body",
+                get_pseudocode=lambda: [
+                    types.SimpleNamespace(line="int main() {"),
+                    types.SimpleNamespace(line="  return 1;"),
+                    types.SimpleNamespace(line="}"),
+                ],
+                get_line_item=lambda *_args: True,
+            )
+
+            def fail_if_direct_decompile(*_args, **_kwargs):
+                nonlocal hexrays_direct_calls
+                hexrays_direct_calls += 1
+                return fake_cfunc
+
+            stubs["ida_hexrays"].decompile = fail_if_direct_decompile
+
+            utils = importlib.import_module("ida_pro_mcp.ida_mcp.utils")
+            api_analysis = importlib.import_module("ida_pro_mcp.ida_mcp.api_analysis")
+
+            def fake_decompile_checked(ea):
+                nonlocal decompile_calls
+                decompile_calls += 1
+                if ea == 0xDEAD:
+                    raise utils.IDAError("Decompilation failed at 0xdead")
+                return fake_cfunc
+
+            utils.decompile_checked = fake_decompile_checked
+            api_analysis.parse_address = lambda s: int(s, 0)
+
+            collected_cfuncs: list[object] = []
+
+            def fake_collect_refs(cfunc):
+                collected_cfuncs.append(cfunc)
+                return [{"addr": "0x5000", "name": "g_flag", "type": "data"}]
+
+            api_analysis._collect_decompile_refs = fake_collect_refs
+
+            # First page: single decompile_checked call, refs attached using same cfunc.
+            res = api_analysis.decompile.__wrapped__("0x401000", offset=0)
+            self.assertEqual(decompile_calls, 1)
+            self.assertEqual(hexrays_direct_calls, 0)
+            self.assertEqual(collected_cfuncs, [fake_cfunc])
+            self.assertEqual(res["addr"], "0x401000")
+            self.assertEqual(res["line_count"], 3)
+            self.assertEqual(res["total_lines"], 3)
+            self.assertFalse(res["truncated"])
+            self.assertEqual(res["cursor"], {"done": True})
+            self.assertEqual(res["refs"], [{"addr": "0x5000", "name": "g_flag", "type": "data"}])
+            self.assertIn("int main() { /*0x401000*/", res["code"])
+
+            # Subsequent page (offset > 0): single decompile_checked call, no refs collected.
+            res_p2 = api_analysis.decompile.__wrapped__("0x401000", offset=1, max_lines=2)
+            self.assertEqual(decompile_calls, 2)
+            self.assertEqual(len(collected_cfuncs), 1)
+            self.assertNotIn("refs", res_p2)
+            self.assertTrue(res_p2["truncated"])
+            self.assertEqual(res_p2["line_count"], 2)
+
+            # Failure path: single decompile_checked call, identical error envelope.
+            err_res = api_analysis.decompile.__wrapped__("0xdead", offset=0)
+            self.assertEqual(decompile_calls, 3)
+            self.assertIsNone(err_res["code"])
+            self.assertEqual(err_res["error"], "Decompilation failed at 0xdead")
+            self.assertEqual(err_res["cursor"], {"done": True})
+
+            # decompile_function_safe preserves 2-tuple contract on success and failure.
+            code, err = utils.decompile_function_safe(0x401000, include_addresses=False)
+            self.assertIsNone(err)
+            self.assertEqual(code, "int main() {\n  return 1;\n}")
+            bad_code, bad_err = utils.decompile_function_safe(0xDEAD)
+            self.assertIsNone(bad_code)
+            self.assertEqual(bad_err, "Decompilation failed at 0xdead")
+
+    def test_search_structs_single_udt_details_call(self):
+        with _mocked_ida_env() as stubs:
+            udt_details_calls: dict[int, int] = {}
+
+            catalog_data = {
+                1: ("MyStruct", 16, True, True, 3, False),
+                2: ("MyUnion", 8, True, True, 2, True),
+                3: ("MyBrokenUdt", 4, True, False, 0, False),
+                4: ("OtherType", 4, False, False, 0, False),
+                5: ("UnrelatedStruct", 12, True, True, 1, False),
+            }
+
+            class FakeUdtData:
+                def __init__(self):
+                    self._count = 0
+                    self.is_union = False
+
+                def size(self):
+                    return self._count
+
+            class FakeTinfo:
+                def __init__(self):
+                    self._ord = 0
+
+                def get_numbered_type(self, _til, ordinal):
+                    if ordinal in catalog_data:
+                        self._ord = ordinal
+                        return True
+                    return False
+
+                def get_type_name(self):
+                    return catalog_data[self._ord][0]
+
+                def get_size(self):
+                    return catalog_data[self._ord][1]
+
+                def is_udt(self):
+                    return catalog_data[self._ord][2]
+
+                def get_udt_details(self, udt_data):
+                    udt_details_calls[self._ord] = udt_details_calls.get(self._ord, 0) + 1
+                    _, _, _, ok, card, is_u = catalog_data[self._ord]
+                    if ok:
+                        udt_data._count = card
+                        udt_data.is_union = is_u
+                    return ok
+
+            stubs["ida_typeinf"].tinfo_t = FakeTinfo
+            stubs["ida_typeinf"].udt_type_data_t = FakeUdtData
+            stubs["ida_typeinf"].get_ordinal_limit = lambda: 6
+
+            api_types = importlib.import_module("ida_pro_mcp.ida_mcp.api_types")
+            found = api_types.search_structs.__wrapped__("MY")
+            self.assertEqual(
+                found,
+                [
+                    {"name": "MyStruct", "size": 16, "cardinality": 3, "is_union": False, "ordinal": 1},
+                    {"name": "MyUnion", "size": 8, "cardinality": 2, "is_union": True, "ordinal": 2},
+                    {"name": "MyBrokenUdt", "size": 4, "cardinality": 0, "is_union": False, "ordinal": 3},
+                ],
+            )
+            self.assertEqual(udt_details_calls, {1: 1, 2: 1, 3: 1})
+
+    def test_type_query_paginates_before_materializing_and_preserves_typedef_udt(self):
+        with _mocked_ida_env() as stubs:
+            str_calls: list[str] = []
+            udt_details_calls: dict[str, int] = {}
+
+            class FakeMemberType:
+                def __init__(self, name: str, size: int):
+                    self._name = name
+                    self._size = size
+
+                def get_size(self):
+                    return self._size
+
+                def _print(self):
+                    return self._name
+
+                def get_type_name(self):
+                    return self._name
+
+                def __str__(self):
+                    return self._name
+
+            class FakeMember:
+                def __init__(self, name: str, byte_off: int, type_name: str, size: int):
+                    self.name = name
+                    self._byte_off = byte_off
+                    self.type = FakeMemberType(type_name, size)
+
+                def begin(self):
+                    return self._byte_off * 8
+
+            class FakeUdtData(list):
+                def __init__(self):
+                    super().__init__()
+                    self.is_union = False
+
+            # Build 20 types including structs, unions, typedef-to-UDT, and pointers.
+            type_specs: dict[int, dict] = {}
+            for i in range(1, 21):
+                if i == 5:
+                    # Typedef aliasing a UDT: is_typedef() AND is_udt() are both True.
+                    type_specs[i] = {
+                        "name": f"Type_{i:02d}_TypedefUdt",
+                        "size": 16,
+                        "is_enum": False,
+                        "is_typedef": True,
+                        "is_func": False,
+                        "is_ptr": False,
+                        "is_udt": True,
+                        "is_union": False,
+                        "members": [FakeMember("f0", 0, "int", 4)],
+                    }
+                elif i % 4 == 0:
+                    type_specs[i] = {
+                        "name": f"Type_{i:02d}_Ptr",
+                        "size": 8,
+                        "is_enum": False,
+                        "is_typedef": False,
+                        "is_func": False,
+                        "is_ptr": True,
+                        "is_udt": False,
+                        "is_union": False,
+                        "pointed": "TargetType",
+                    }
+                else:
+                    type_specs[i] = {
+                        "name": f"Type_{i:02d}_Struct",
+                        "size": i * 4,
+                        "is_enum": False,
+                        "is_typedef": False,
+                        "is_func": False,
+                        "is_ptr": False,
+                        "is_udt": True,
+                        "is_union": (i == 2),
+                        "members": [
+                            FakeMember("a", 0, "uint32_t", 4),
+                            FakeMember("b", 4, "SubStruct", 8),
+                        ],
+                    }
+
+            class FakeTinfo:
+                def __init__(self):
+                    self._spec: dict | None = None
+
+                def get_numbered_type(self, _til, ordinal):
+                    spec = type_specs.get(ordinal)
+                    if spec is None:
+                        return False
+                    self._spec = spec
+                    return True
+
+                def get_type_name(self):
+                    return self._spec["name"] if self._spec else ""
+
+                def get_size(self):
+                    return self._spec["size"] if self._spec else 0
+
+                def is_enum(self):
+                    return self._spec["is_enum"]
+
+                def is_typedef(self):
+                    return self._spec["is_typedef"]
+
+                def is_func(self):
+                    return self._spec["is_func"]
+
+                def is_ptr(self):
+                    return self._spec["is_ptr"]
+
+                def is_udt(self):
+                    return self._spec["is_udt"]
+
+                def get_udt_details(self, udt_data):
+                    name = self._spec["name"]
+                    udt_details_calls[name] = udt_details_calls.get(name, 0) + 1
+                    udt_data.is_union = self._spec["is_union"]
+                    udt_data.extend(self._spec.get("members", []))
+                    return True
+
+                def get_pointed_object(self, out_tif):
+                    if self._spec and self._spec.get("pointed"):
+                        out_tif._spec = {"name": self._spec["pointed"]}
+                        return True
+                    return False
+
+                def __str__(self):
+                    name = self._spec["name"]
+                    str_calls.append(name)
+                    return f"decl {name}"
+
+            stubs["ida_typeinf"].tinfo_t = FakeTinfo
+            stubs["ida_typeinf"].udt_type_data_t = FakeUdtData
+            stubs["ida_typeinf"].get_ordinal_limit = lambda: 21
+
+            api_types = importlib.import_module("ida_pro_mcp.ida_mcp.api_types")
+
+            orig_type_kind = api_types._type_kind
+            type_kind_calls = 0
+
+            def counting_type_kind(tif):
+                nonlocal type_kind_calls
+                type_kind_calls += 1
+                return orig_type_kind(tif)
+
+            api_types._type_kind = counting_type_kind
+
+            # Clear UDT detail counts from catalog build (_type_kind calls get_udt_details for non-typedef UDTs)
+            # and verify query-time calls separately.
+            res_list = api_types.type_query.__wrapped__(
+                [
+                    {
+                        "kind": "udt",
+                        "offset": 2,
+                        "count": 3,
+                        "sort_by": "ordinal",
+                        "include_decl": True,
+                        "include_members": True,
+                        "include_relationships": True,
+                    },
+                    {
+                        "kind": "typedef",
+                        "offset": 0,
+                        "count": 10,
+                        "include_decl": False,
+                    },
+                ]
+            )
+
+            # _type_kind computed exactly once per ordinal across both queries.
+            self.assertEqual(type_kind_calls, 20)
+
+            udt_res, typedef_res = res_list
+            # 15 UDTs total (20 - 5 pointers; ordinal 5 typedef-to-UDT MUST be included!).
+            self.assertEqual(udt_res["total"], 15)
+            self.assertEqual(udt_res["next_offset"], 5)
+            # Ordinals of UDTs: 1, 2, 3, 5, 6, ... -> slice [2:5] is ordinals 3, 5, 6.
+            self.assertEqual([r["ordinal"] for r in udt_res["data"]], [3, 5, 6])
+            # Ordinal 5 keeps kind="typedef" while matching kind="udt".
+            self.assertEqual(udt_res["data"][1]["kind"], "typedef")
+            # str(tif) was called ONLY for the 3 paged rows (second query had include_decl=False).
+            self.assertEqual(
+                str_calls,
+                ["Type_03_Struct", "Type_05_TypedefUdt", "Type_06_Struct"],
+            )
+            # Check members + relationships were both populated from a single get_udt_details call per paged row.
+            self.assertEqual(udt_res["data"][0]["member_count"], 2)
+            self.assertEqual(udt_res["data"][0]["related_types"], ["SubStruct", "uint32_t"])
+            # Ordinal 5 (typedef-to-UDT): _type_kind returned early on is_typedef(), so only 1 call total during materialization!
+            self.assertEqual(udt_details_calls["Type_05_TypedefUdt"], 1)
+            # Ordinals 3 & 6: 1 call in _type_kind + 1 shared call for members & relationships = 2 total (not 3).
+            self.assertEqual(udt_details_calls["Type_03_Struct"], 2)
+            self.assertEqual(udt_details_calls["Type_06_Struct"], 2)
+            # Non-paged UDTs (e.g. ordinal 7): only 1 call from _type_kind, 0 during materialization.
+            self.assertEqual(udt_details_calls["Type_07_Struct"], 1)
+
+            # Typedef query matches ordinal 5 only.
+            self.assertEqual(typedef_res["total"], 1)
+            self.assertEqual([r["ordinal"] for r in typedef_res["data"]], [5])
+
+    def test_func_profile_early_stop_and_single_func_items_pass(self):
+        with _mocked_ida_env() as stubs:
+            func_eas = [0x1000 + i * 0x100 for i in range(50)]
+            func_sizes = {ea: 0x20 + ((idx % 5) * 0x10) for idx, ea in enumerate(func_eas)}
+            func_names = {
+                ea: f"alpha_{idx:02d}" if idx % 2 == 0 else f"beta_{idx:02d}"
+                for idx, ea in enumerate(func_eas)
+            }
+            yielded_functions = 0
+            func_items_calls: dict[int, int] = {}
+
+            def fake_functions():
+                nonlocal yielded_functions
+                for ea in func_eas:
+                    yielded_functions += 1
+                    yield ea
+
+            def fake_get_func(ea):
+                for start in func_eas:
+                    if start <= ea < start + func_sizes[start]:
+                        return types.SimpleNamespace(
+                            start_ea=start, end_ea=start + func_sizes[start]
+                        )
+                return None
+
+            def fake_func_items(start_ea):
+                func_items_calls[start_ea] = func_items_calls.get(start_ea, 0) + 1
+                return [start_ea, start_ea + 4, start_ea + 8]
+
+            def fake_decode(insn, ea):
+                if ea % 0x100 == 0:
+                    insn.itype = stubs["idaapi"].NN_call
+                    insn.ops = [types.SimpleNamespace(type=stubs["idaapi"].o_imm, value=0x42)]
+                    return 4
+                insn.itype = 0
+                insn.ops = []
+                return 4
+
+            stubs["idautils"].Functions = fake_functions
+            stubs["idautils"].FuncItems = fake_func_items
+            stubs["idautils"].CodeRefsFrom = lambda ea, _f=0: [0x1100] if ea % 0x100 == 4 else []
+            stubs["idautils"].CodeRefsTo = lambda _ea, _f=0: []
+            stubs["idautils"].XrefsFrom = lambda ea, _f=0: (
+                [types.SimpleNamespace(iscode=False, to=0x9000)] if ea % 0x100 == 8 else []
+            )
+            stubs["idaapi"].get_func = fake_get_func
+            stubs["idaapi"].FlowChart = lambda _fn: [object(), object()]
+            stubs["idaapi"].decode_insn = fake_decode
+            stubs["ida_funcs"].get_func_name = lambda ea: func_names.get(ea, "")
+            stubs["ida_nalt"].get_tinfo = lambda _tif, _ea: True
+            stubs["ida_nalt"].get_str_type = lambda ea: stubs["ida_nalt"].STRTYPE_C if ea == 0x9000 else -1
+            stubs["idc"].get_strlit_contents = lambda ea: b"hello" if ea == 0x9000 else None
+
+            api_analysis = importlib.import_module("ida_pro_mcp.ida_mcp.api_analysis")
+
+            # 1) Default ascending addr order stops after offset + count + 1 = 2 + 3 + 1 = 6 functions.
+            res = api_analysis.func_profile.__wrapped__(
+                {"offset": 2, "count": 3, "include_lists": True}
+            )
+            self.assertEqual(yielded_functions, 6)
+            self.assertEqual(res[0]["next_offset"], 5)
+            self.assertEqual([item["addr"] for item in res[0]["data"]], ["0x1200", "0x1300", "0x1400"])
+            # Each profiled function walked FuncItems exactly ONCE (not 4 times).
+            self.assertEqual(func_items_calls, {0x1200: 1, 0x1300: 1, 0x1400: 1})
+            first = res[0]["data"][0]
+            self.assertEqual(first["instruction_count"], 3)
+            self.assertEqual(first["basic_block_count"], 2)
+            self.assertEqual(first["callee_count"], 1)
+            self.assertEqual(first["callees"], [{"addr": "0x1100", "name": "beta_01"}])
+            self.assertEqual(first["string_ref_count"], 1)
+            self.assertEqual(first["strings"], [{"addr": "0x9000", "length": 5, "string": "hello"}])
+            self.assertEqual(first["constant_count"], 1)
+            self.assertEqual(first["constants"], [{"addr": "0x1200", "value": "0x42", "decimal": 66}])
+
+            # 2) Filtered streaming stops as soon as offset + count + 1 matching functions are found.
+            yielded_functions = 0
+            res_filt = api_analysis.func_profile.__wrapped__(
+                {"filter": "beta_*", "offset": 1, "count": 2}
+            )
+            # beta_ functions are odd indices: 1, 3, 5, 7 -> 4th match is index 7 (8th yielded function).
+            self.assertEqual(yielded_functions, 8)
+            self.assertEqual(res_filt[0]["next_offset"], 3)
+            self.assertEqual([item["name"] for item in res_filt[0]["data"]], ["beta_03", "beta_05"])
+
+            # 3) Size descending preserves stable tie-breaking (ascending start_ea for equal sizes).
+            res_size = api_analysis.func_profile.__wrapped__(
+                {"sort_by": "size", "descending": True, "offset": 0, "count": 3}
+            )
+            # Largest size is 0x60 at indices 4, 9, 14, ... -> stable sort keeps 0x1400, 0x1900, 0x1e00.
+            self.assertEqual([item["addr"] for item in res_size[0]["data"]], ["0x1400", "0x1900", "0x1e00"])
+
+    def test_survey_binary_single_pass_matches_three_pass_helpers(self):
+        with _mocked_ida_env() as stubs:
+            stubs["idaapi"].FUNC_LIB = 1
+            stubs["idaapi"].FUNC_THUNK = 2
+            stubs["idaapi"].fl_CF = 17
+            stubs["idaapi"].fl_CN = 19
+            stubs["idaapi"].get_imagebase = lambda: 0x400000
+            stubs["ida_ida"].inf_get_procname = lambda: "metapc"
+            stubs["ida_ida"].inf_is_64bit = lambda: True
+            stubs["ida_ida"].inf_is_32bit_exactly = lambda: False
+            stubs["ida_ida"].inf_get_min_ea = lambda: 0x400000
+            stubs["ida_ida"].inf_get_max_ea = lambda: 0x410000
+            stubs["ida_ida"].inf_get_omin_ea = lambda: 0x400000
+            stubs["ida_ida"].inf_get_omax_ea = lambda: 0x410000
+            stubs["ida_ida"].inf_is_be = lambda: False
+            stubs["ida_nalt"].get_root_filename = lambda: "sample.bin"
+            stubs["ida_nalt"].get_import_module_qty = lambda: 0
+            stubs["ida_segment"].get_segm_qty = lambda: 0
+            stubs["idautils"].Segments = list
+            stubs["idautils"].peutils_t = lambda: types.SimpleNamespace(header=lambda: b"")
+
+            # 8 functions: mix of named, unnamed (sub_), library, thunk, wrapper, leaf, dispatcher, complex.
+            specs = {
+                0x1000: ("main", 0x80, 0, [], [0x1100, 0x1200]),
+                0x1100: ("sub_1100", 0x40, 0, [(0x1000, 17), (0x1200, 19)], [0x1300]),
+                0x1200: ("helper", 0x120, 0, [(0x1000, 17)], []),
+                0x1300: ("lib_printf", 0x30, 1, [(0x1100, 17)], []),
+                0x1400: ("thunk_fn", 0x8, 2, [(0x1000, 17), (0x1100, 17), (0x1200, 17)], []),
+                0x1500: ("sub_1500", 0x50, 0, [], []),
+                0x1600: ("extra_named", 0x40, 0, [(0x1000, 17)], []),
+                0x1700: ("sub_1700", 0x40, 0, [], []),
+            }
+            all_eas = list(specs.keys())
+
+            counts = {"get_func": 0, "XrefsTo": 0, "FuncItems": 0}
+
+            def fake_get_func(ea):
+                counts["get_func"] += 1
+                if ea not in specs:
+                    return None
+                _name, size, flags, _in, _out = specs[ea]
+                return types.SimpleNamespace(
+                    start_ea=ea, end_ea=ea + size, flags=flags, size=lambda s=size: s
+                )
+
+            def fake_xrefs_to(ea, _flags=0):
+                counts["XrefsTo"] += 1
+                for frm, xtype in specs[ea][3]:
+                    yield types.SimpleNamespace(frm=frm, type=xtype)
+
+            def fake_func_items(ea):
+                counts["FuncItems"] += 1
+                return [ea]
+
+            def fake_xrefs_from(item_ea, _flags=0):
+                for target in specs[item_ea][4]:
+                    yield types.SimpleNamespace(to=target, type=17)
+
+            stubs["idaapi"].get_func = fake_get_func
+            stubs["idaapi"].get_name = lambda ea: specs[ea][0]
+            stubs["idc"].get_idb_path = lambda: "/tmp/sample.idb"
+            stubs["idc"].get_name = lambda ea, _flags=0: specs[ea][0]
+            stubs["idautils"].Functions = lambda: all_eas
+            stubs["idautils"].XrefsTo = fake_xrefs_to
+            stubs["idautils"].FuncItems = fake_func_items
+            stubs["idautils"].XrefsFrom = fake_xrefs_from
+
+            api_survey = importlib.import_module("ida_pro_mcp.ida_mcp.api_survey")
+            api_survey._get_strings_cache = lambda: []
+            api_survey._MAX_FUNC_ITER = 6  # exercise truncation on 8 functions
+
+            # Standard mode: verify call counts (get_func once per all 8, XrefsTo/FuncItems once per capped 6).
+            std_res = api_survey.survey_binary.__wrapped__(detail_level="standard")
+            self.assertEqual(counts["get_func"], 8)
+            self.assertEqual(counts["XrefsTo"], 6)
+            self.assertEqual(counts["FuncItems"], 6)
+            self.assertIn("_note", std_res)
+
+            # Verify exact output parity with the legacy three-pass helpers.
+            expected_stats = api_survey._build_statistics(all_eas, 0, 0)
+            expected_interesting = api_survey._build_interesting_functions(all_eas[:6], True)
+            expected_cg = api_survey._build_call_graph_summary(all_eas[:6])
+            self.assertEqual(std_res["statistics"], expected_stats)
+            self.assertEqual(std_res["interesting_functions"], expected_interesting)
+            self.assertEqual(std_res["call_graph_summary"], expected_cg)
+
+            # Minimal mode: zero XrefsTo/FuncItems calls, identical statistics.
+            counts["get_func"] = counts["XrefsTo"] = counts["FuncItems"] = 0
+            min_res = api_survey.survey_binary.__wrapped__(detail_level="minimal")
+            self.assertEqual(counts["get_func"], 8)
+            self.assertEqual(counts["XrefsTo"], 0)
+            self.assertEqual(counts["FuncItems"], 0)
+            self.assertEqual(min_res["statistics"], expected_stats)
+            self.assertNotIn("interesting_functions", min_res)
+            self.assertNotIn("call_graph_summary", min_res)
+
+
 if __name__ == "__main__":
     unittest.main()
