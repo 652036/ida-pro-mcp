@@ -922,10 +922,8 @@ def paginate(data: list[T], offset: int, count: int) -> Page[T]:
     }
 
 
-def pattern_filter(data: list[T], pattern: str, key: str) -> list[T]:
-    if not pattern:
-        return data
-
+def compile_pattern_matcher(pattern: str) -> Callable[[str], bool]:
+    """Compile a regex (/pat/flags), glob (* or ?), or case-insensitive substring matcher."""
     regex = None
     glob_regex = None
     pattern_lower = ""
@@ -958,6 +956,19 @@ def pattern_filter(data: list[T], pattern: str, key: str) -> list[T]:
     if regex is None and glob_regex is None and not pattern_lower:
         pattern_lower = pattern.lower()
 
+    if regex is not None:
+        return lambda text: bool(regex.search(text))
+    if glob_regex is not None:
+        return lambda text: bool(glob_regex.match(os.path.normcase(text.lower())))
+    return lambda text: pattern_lower in text.lower()
+
+
+def pattern_filter(data: list[T], pattern: str, key: str) -> list[T]:
+    if not pattern:
+        return data
+
+    matcher = compile_pattern_matcher(pattern)
+
     def get_value(item) -> str:
         try:
             v = item[key]
@@ -965,15 +976,7 @@ def pattern_filter(data: list[T], pattern: str, key: str) -> list[T]:
             v = getattr(item, key, "")
         return "" if v is None else str(v)
 
-    def matches(item) -> bool:
-        text = get_value(item)
-        if regex is not None:
-            return bool(regex.search(text))
-        if glob_regex is not None:
-            return bool(glob_regex.match(os.path.normcase(text.lower())))
-        return pattern_lower in text.lower()
-
-    return [item for item in data if matches(item)]
+    return [item for item in data if matcher(get_value(item))]
 
 
 def refresh_decompiler_widget():
@@ -1144,10 +1147,10 @@ def decompile_checked(addr: int):
     return cfunc
 
 
-def decompile_function_safe(
+def decompile_function_with_cfunc(
     ea: int, include_addresses: bool = True
-) -> tuple[str | None, str | None]:
-    """Safely decompile a function. Returns (code, error); exactly one is non-None."""
+) -> tuple[str | None, Any | None, str | None]:
+    """Safely decompile a function. Returns (code, cfunc, error) from one decompile_checked call."""
     import ida_lines
     import ida_kernwin
 
@@ -1179,11 +1182,21 @@ def decompile_function_safe(
                 lines.append(f"{text} /*{line_ea:#x}*/")
             else:
                 lines.append(text)
-        return "\n".join(lines), None
+        return "\n".join(lines), cfunc, None
     except IDAError as e:
-        return None, str(e)
+        return None, None, str(e)
     except Exception as e:
-        return None, f"Decompilation failed at {hex(ea)}: {e}"
+        return None, None, f"Decompilation failed at {hex(ea)}: {e}"
+
+
+def decompile_function_safe(
+    ea: int, include_addresses: bool = True
+) -> tuple[str | None, str | None]:
+    """Safely decompile a function. Returns (code, error); exactly one is non-None."""
+    code, _cfunc, err = decompile_function_with_cfunc(
+        ea, include_addresses=include_addresses
+    )
+    return code, err
 
 
 def get_assembly_lines(ea: int) -> str:

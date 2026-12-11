@@ -396,6 +396,108 @@ def _build_call_graph_summary(func_eas: list[int]) -> dict:
 
 
 
+def _analyze_functions(
+    all_func_eas: list[int],
+    string_count: int,
+    segment_count: int,
+    minimal: bool,
+) -> tuple[dict, list[dict] | None, dict | None]:
+    """Compute statistics, interesting_functions, and call_graph_summary in one pass."""
+    import idaapi
+    import idautils
+    import idc
+
+    total = len(all_func_eas)
+    named = 0
+    library = 0
+    unnamed = 0
+
+    candidates: list[tuple[int, int, object, str, int, int]] = []
+    total_edges = 0
+    root_functions: list[str] = []
+    leaf_count = 0
+    call_xref_types = (idaapi.fl_CF, idaapi.fl_CN) if not minimal else ()
+
+    for idx, ea in enumerate(all_func_eas):
+        name = idc.get_name(ea, 0) or ""
+        func = idaapi.get_func(ea)
+        flags = func.flags if func else 0
+
+        if name.startswith("sub_"):
+            unnamed += 1
+        elif flags & idaapi.FUNC_LIB:
+            library += 1
+        else:
+            named += 1
+
+        if minimal or idx >= _MAX_FUNC_ITER:
+            continue
+
+        is_interesting = func is not None and not _is_library_func(ea, name, flags)
+
+        has_callers = False
+        xref_count = 0
+        if is_interesting:
+            for xref in idautils.XrefsTo(ea, 0):
+                xref_count += 1
+                if not has_callers and xref.type in call_xref_types:
+                    has_callers = True
+        else:
+            for xref in idautils.XrefsTo(ea, 0):
+                if xref.type in call_xref_types:
+                    has_callers = True
+                    break
+
+        callee_count = 0
+        for item_ea in idautils.FuncItems(ea):
+            for xref in idautils.XrefsFrom(item_ea, 0):
+                if xref.type in call_xref_types:
+                    callee_count += 1
+
+        total_edges += callee_count
+        if not has_callers and len(root_functions) < 100:
+            root_functions.append(name or hex(ea))
+        if callee_count == 0:
+            leaf_count += 1
+
+        if is_interesting:
+            candidates.append((xref_count, ea, func, name, func.size(), callee_count))
+
+    statistics = {
+        "total_functions": total,
+        "named_functions": named,
+        "library_functions": library,
+        "unnamed_functions": unnamed,
+        "total_strings": string_count,
+        "total_segments": segment_count,
+    }
+
+    if minimal:
+        return statistics, None, None
+
+    candidates.sort(key=lambda t: t[0], reverse=True)
+    interesting_functions = [
+        {
+            "addr": hex(ea),
+            "name": name,
+            "size": size,
+            "xref_count": xref_count,
+            "callee_count": callee_count,
+            "type": _classify_func(ea, func, name, callee_count),
+        }
+        for xref_count, ea, func, name, size, callee_count in candidates[:15]
+    ]
+
+    call_graph_summary = {
+        "total_edges": total_edges,
+        "max_depth_estimate": None,  # would require full DFS; omitted for performance
+        "root_functions": root_functions,
+        "leaf_functions_count": leaf_count,
+    }
+
+    return statistics, interesting_functions, call_graph_summary
+
+
 @tool
 @idasync
 @tool_timeout(120.0)
@@ -413,31 +515,29 @@ def survey_binary(
 
     minimal = detail_level == "minimal"
 
-    # Collect all function addresses once, cap at _MAX_FUNC_ITER for large binaries.
+    # Collect all function addresses once, cap xref analysis at _MAX_FUNC_ITER for large binaries.
     all_func_eas = list(idautils.Functions())
     truncated = len(all_func_eas) > _MAX_FUNC_ITER
-    if truncated:
-        func_eas = all_func_eas[:_MAX_FUNC_ITER]
-    else:
-        func_eas = all_func_eas
 
     strings = _get_strings_cache()
     segments = _build_segments()
 
+    statistics, interesting_functions, call_graph_summary = _analyze_functions(
+        all_func_eas, len(strings), len(segments), minimal
+    )
+
     result: dict = {
         "metadata": _build_metadata(),
-        "statistics": _build_statistics(
-            all_func_eas, len(strings), len(segments)
-        ),
+        "statistics": statistics,
         "segments": segments,
         "entrypoints": _build_entrypoints(),
     }
 
     if not minimal:
         result["interesting_strings"] = _build_interesting_strings()
-        result["interesting_functions"] = _build_interesting_functions(func_eas, truncated)
+        result["interesting_functions"] = interesting_functions
         result["imports_by_category"] = _build_imports_by_category()
-        result["call_graph_summary"] = _build_call_graph_summary(func_eas)
+        result["call_graph_summary"] = call_graph_summary
 
     if truncated:
         result["_note"] = (
