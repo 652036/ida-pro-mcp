@@ -1,7 +1,11 @@
 """idalib supervisor tests that do not require IDA/idalib."""
 
+import json
+import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 
@@ -1506,3 +1510,79 @@ def test_open_session_still_raises_when_no_concurrent_winner(tmp_path):
     sup = _FailingOpen()
     with pytest.raises(RuntimeError, match="Failed to open database"):
         sup.open_session(str(binary.resolve()))
+
+
+def test_list_sessions_probes_in_parallel_without_holding_lock(tmp_path, monkeypatch):
+    all_probing = Barrier(4)
+    release = Event()
+    monkeypatch.setattr(supmod._discovery, "discover_instances", lambda: [])
+    states = {"s0": "ok", "s1": "busy", "s2": "dead"}
+
+    class _ProbingSupervisor(_FakeSupervisor):
+        def _probe_session_health(self, session, **_kwargs):
+            all_probing.wait(timeout=5)
+            assert release.wait(timeout=5)
+            return {"state": states[session.session_id]}
+
+    sup = _ProbingSupervisor()
+    for session_id in states:
+        path = tmp_path / f"{session_id}.i64"
+        session = supmod.WorkerSession(session_id, str(path), path.name)
+        sup._register_session_locked(session, str(path))
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        listing = executor.submit(sup.list_sessions)
+        try:
+            all_probing.wait(timeout=5)
+            peek = executor.submit(sup.peek_session, "s0")
+            assert peek.result(timeout=3).session_id == "s0"
+        finally:
+            release.set()
+        entries = listing.result(timeout=5)
+
+    assert [(entry["session_id"], entry["is_active"], entry["busy"]) for entry in entries] == [
+        ("s0", True, False),
+        ("s1", True, True),
+        ("s2", False, False),
+    ]
+
+
+def test_discover_instances_probes_in_parallel_and_keeps_updated_registration(tmp_path, monkeypatch):
+    discovery = supmod._import_discovery()
+    monkeypatch.setattr(discovery, "get_instances_dir", lambda: str(tmp_path))
+    entries = [
+        (9101, "2026-01-01T00:00:03+00:00"),
+        (9102, "2026-01-01T00:00:01+00:00"),
+        (9103, "2026-01-01T00:00:02+00:00"),
+        (9104, "2026-01-01T00:00:02+00:00"),
+        (9105, "2026-01-01T00:00:02+00:00"),
+    ]
+    registrations = {}
+    for port, started_at in entries:
+        path = tmp_path / f"instance_{port}.json"
+        path.write_text(
+            json.dumps({"host": "127.0.0.1", "port": port, "pid": os.getpid(), "started_at": started_at}),
+            encoding="utf-8",
+        )
+        registrations[port] = path
+
+    all_probing = Barrier(len(entries))
+
+    def probe(_host, port, *, timeout):
+        all_probing.wait(timeout=5)
+        assert timeout == 1.0
+        if port == 9105:
+            original = registrations[port]
+            fresh = json.loads(original.read_text(encoding="utf-8"))
+            fresh["binary"] = "new"
+            replacement = tmp_path / "new-registration.tmp"
+            replacement.write_text(json.dumps(fresh), encoding="utf-8")
+            replacement.replace(original)
+        return port not in {9103, 9105}
+
+    monkeypatch.setattr(discovery, "probe_instance", probe)
+    found = discovery.discover_instances()
+
+    assert [instance["port"] for instance in found] == [9102, 9104, 9101]
+    assert not registrations[9103].exists()
+    assert json.loads(registrations[9105].read_text(encoding="utf-8"))["binary"] == "new"

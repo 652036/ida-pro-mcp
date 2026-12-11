@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -1162,13 +1163,14 @@ class IdalibSupervisor:
 
     def list_sessions(self) -> list[IdalibSessionListInfo]:
         with self._lock:
-            adopted = [
-                self._session_list_entry(session) for session in self.sessions.values()
-            ]
-            adopted_path_keys = {
-                key
-                for key in self.path_to_session
-            }
+            sessions = list(self.sessions.values())
+            adopted_path_keys = set(self.path_to_session)
+
+        if len(sessions) <= 1:
+            adopted = [self._session_list_entry(session) for session in sessions]
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(sessions), 8)) as executor:
+                adopted = list(executor.map(self._session_list_entry, sessions))
 
         unadopted: list[IdalibSessionListInfo] = []
         try:

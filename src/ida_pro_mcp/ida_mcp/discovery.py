@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import TypedDict
 
 
@@ -161,12 +162,13 @@ def discover_instances() -> list[InstanceInfo]:
     if not os.path.isdir(instances_dir):
         return []
 
-    result: list[InstanceInfo] = []
+    candidates: list[tuple[str, InstanceInfo, os.stat_result]] = []
     pattern = os.path.join(instances_dir, "instance_*.json")
     for file_path in glob.glob(pattern):
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 info: InstanceInfo = json.load(f)
+                registration = os.fstat(f.fileno())
         except (json.JSONDecodeError, OSError):
             try:
                 os.unlink(file_path)
@@ -192,16 +194,38 @@ def discover_instances() -> list[InstanceInfo]:
                 pass
             continue
 
-        # Secondary check: verify the instance is actually listening.
-        # Catches PID reuse (Windows can recycle PIDs quickly) and
-        # cases where the process is alive but the server crashed.
-        if not probe_instance(info["host"], info["port"], timeout=1.0):
+        candidates.append((file_path, info, registration))
+
+    # Secondary check: verify each candidate instance is actually listening.
+    # Catches PID reuse (Windows can recycle PIDs quickly) and cases where the
+    # process is alive but the server crashed. Probe concurrently so multiple
+    # unresponsive instances do not serialize 1.0s TCP timeouts.
+    def _probe_candidate(item: tuple[str, InstanceInfo, os.stat_result]) -> bool:
+        _, info, _ = item
+        return probe_instance(info["host"], info["port"], timeout=1.0)
+
+    if len(candidates) <= 1:
+        reachability = [_probe_candidate(item) for item in candidates]
+    else:
+        max_workers = min(len(candidates), 8)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            reachability = list(executor.map(_probe_candidate, candidates))
+
+    result: list[InstanceInfo] = []
+    for (file_path, info, registration), reachable in zip(candidates, reachability):
+        if not reachable:
             try:
-                os.unlink(file_path)
+                # A new registration may have replaced this file during the lookup.
+                current = os.stat(file_path)
+                if (
+                    os.path.samestat(registration, current)
+                    and registration.st_mtime_ns == current.st_mtime_ns
+                    and registration.st_size == current.st_size
+                ):
+                    os.unlink(file_path)
             except OSError:
                 pass
             continue
-
         result.append(info)
 
     result.sort(key=lambda x: x.get("started_at", ""))
