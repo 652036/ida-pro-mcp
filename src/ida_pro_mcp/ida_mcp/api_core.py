@@ -22,7 +22,7 @@ import ida_typeinf
 import idc
 
 from .mainthread import get_pump
-from .rpc import tool
+from .rpc import ToolErrorResult, tool
 from .sync import idasync, get_tool_deadline
 from .utils import (
     ConvertedNumber,
@@ -1128,12 +1128,12 @@ def find_regex(
     try:
         regex = re.compile(pattern, re.IGNORECASE)
     except re.error as e:
-        return {
+        return ToolErrorResult({
             "n": 0,
             "matches": [],
             "cursor": {"done": True},
             "error": f"Invalid regex: {e}",
-        }
+        })
     strings = _get_strings_cache()
 
     skipped = 0
@@ -1263,7 +1263,7 @@ def search_text(
 
     include = (include or "all").lower()
     if include not in ("disasm", "comments", "all"):
-        return {"n": 0, "hits": [], "cursor": {"done": True}, "error": f"invalid include: {include!r}"}
+        return ToolErrorResult({"n": 0, "hits": [], "cursor": {"done": True}, "error": f"invalid include: {include!r}"})
 
     want_disasm = include in ("disasm", "all")
     want_comments = include in ("comments", "all")
@@ -1274,7 +1274,7 @@ def search_text(
             flags = 0 if case_sensitive else re.IGNORECASE
             rx = re.compile(pattern, flags)
         except re.error as e:
-            return {"n": 0, "hits": [], "cursor": {"done": True}, "error": f"invalid regex: {e}"}
+            return ToolErrorResult({"n": 0, "hits": [], "cursor": {"done": True}, "error": f"invalid regex: {e}"})
         matcher = lambda s: bool(rx.search(s))
     elif case_sensitive:
         needle = pattern
@@ -1291,7 +1291,7 @@ def search_text(
         try:
             start_ea = parse_address(start)
         except Exception as e:
-            return {"n": 0, "hits": [], "cursor": {"done": True}, "error": f"invalid start: {e}"}
+            return ToolErrorResult({"n": 0, "hits": [], "cursor": {"done": True}, "error": f"invalid start: {e}"})
     else:
         start_ea = segments[0][0]
 
@@ -1299,7 +1299,7 @@ def search_text(
         try:
             end_ea = parse_address(end)
         except Exception as e:
-            return {"n": 0, "hits": [], "cursor": {"done": True}, "error": f"invalid end: {e}"}
+            return ToolErrorResult({"n": 0, "hits": [], "cursor": {"done": True}, "error": f"invalid end: {e}"})
     else:
         end_ea = segments[-1][1]
 

@@ -14,7 +14,7 @@ import ida_name
 import ida_ua
 
 from .compat import tinfo_get_udm
-from .rpc import tool
+from .rpc import ToolErrorResult, tool
 from .sync import idasync, IDAError
 from .utils import (
     parse_address,
@@ -141,7 +141,7 @@ def add_bookmark(
             break
 
     if free_slot is None:
-        return {
+        return ToolErrorResult({
             "addr": addr,
             "ea": hex(ea),
             "slot": None,
@@ -149,7 +149,7 @@ def add_bookmark(
             "prefix": prefix,
             "ok": False,
             "error": "No free bookmark slot",
-        }
+        })
 
     idc.put_bookmark(ea, 0, 0, 0, free_slot, title)
     return {
@@ -1171,7 +1171,10 @@ def undefine(
 
 
 class ForceRecompileOp(TypedDict, total=False):
-    addr: str  # function entry, or "*" / omitted to recompile every function
+    addr: Annotated[
+        str,
+        "Function entry address to invalidate, or '*' / omitted to recompile every function",
+    ]
 
 
 class ForceRecompileResult(TypedDict, total=False):
@@ -1256,12 +1259,17 @@ def force_recompile(
 
 
 class SetOpTypeOp(TypedDict, total=False):
-    addr: str          # instruction EA
-    op_n: int          # operand index (0 = first operand)
-    kind: str          # "stroff" | "offset" | "hex" | "dec" | "char" | "binary" | "stkvar"
-    struct: NotRequired[str]   # struct name (required for kind="stroff")
-    delta: NotRequired[int]    # offset within struct (default 0)
-    target_addr: NotRequired[str]  # for kind="offset", the symbol the operand references
+    addr: Annotated[str, "Instruction EA"]
+    op_n: Annotated[int, "Operand index (0 = first operand)"]
+    kind: Annotated[
+        str,
+        "Operand type kind: 'stroff', 'offset', 'hex', 'dec', 'char', 'binary', 'octal', or 'stkvar'",
+    ]
+    struct: NotRequired[Annotated[str, "Struct name (required for kind='stroff')"]]
+    delta: NotRequired[Annotated[int, "Offset within struct in bytes (default: 0)"]]
+    target_addr: NotRequired[
+        Annotated[str, "Target symbol or address referenced by the operand (for kind='offset')"]
+    ]
 
 
 class SetOpTypeResult(TypedDict, total=False):
@@ -1365,10 +1373,15 @@ def set_op_type(
 
 
 class MakeDataOp(TypedDict, total=False):
-    addr: str
-    type: str  # full C declaration, e.g. "ISP_SNS_STATE_S * g_pastImx290[4]"
-    name: NotRequired[str]   # optional rename
-    delete_existing: NotRequired[bool]  # default True
+    addr: Annotated[str, "Target address where the data item will be created"]
+    type: Annotated[
+        str,
+        "Full C type declaration (e.g. 'ISP_SNS_STATE_S * g_pastImx290[4]')",
+    ]
+    name: NotRequired[Annotated[str, "Optional symbol name to assign at the address"]]
+    delete_existing: NotRequired[
+        Annotated[bool, "Delete existing items overlapping the new type size (default: true)"]
+    ]
 
 
 class MakeDataResult(TypedDict, total=False):

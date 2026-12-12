@@ -317,9 +317,9 @@ def test_handle_tools_call_errors_when_database_missing():
             }
         )
         assert result is not None
-        assert result["result"]["isError"] is True
-        text = result["result"]["content"][0]["text"]
-        assert "database is required" in text
+        assert "error" in result
+        assert result["error"]["code"] == -32602
+        assert "database is required" in result["error"]["message"]
         assert not supmod.supervisor.forwarded
     finally:
         supmod.supervisor = old_supervisor
@@ -341,8 +341,9 @@ def test_handle_tools_call_errors_when_database_empty():
             }
         )
         assert result is not None
-        assert result["result"]["isError"] is True
-        assert "database is required" in result["result"]["content"][0]["text"]
+        assert "error" in result
+        assert result["error"]["code"] == -32602
+        assert "database is required" in result["error"]["message"]
     finally:
         supmod.supervisor = old_supervisor
 

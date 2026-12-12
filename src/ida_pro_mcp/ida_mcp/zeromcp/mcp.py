@@ -13,7 +13,7 @@ import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, HTTPServer
-from typing import Any, Callable, Union, Annotated, BinaryIO, NotRequired, get_origin, get_args, get_type_hints, is_typeddict
+from typing import Any, Callable, Literal, Union, Annotated, BinaryIO, NotRequired, get_origin, get_args, get_type_hints, is_typeddict
 from types import UnionType
 from urllib.parse import urlparse, parse_qs, urlunparse
 from io import BufferedIOBase
@@ -40,7 +40,10 @@ class ToolErrorResult(dict):
 
 
 _STRUCTURED_CONTENT_MIN_PROTOCOL = "2025-06-18"
+_DEFAULT_HTTP_PROTOCOL = "2025-06-18"
+_DEFAULT_SSE_PROTOCOL = "2024-11-05"
 _LEGACY_DUAL_PAYLOAD_ENV = "IDA_MCP_LEGACY_DUAL_PAYLOAD"
+RESOURCE_OUTPUT_LIMIT_MAX_CHARS = 50000
 
 
 def _legacy_dual_payload_enabled() -> bool:
@@ -74,9 +77,18 @@ def format_tool_content_summary(result: Any, *, truncated: bool = False) -> str:
 class _LegacyDualPayload(dict):
     """Carry our serialized structured data without placing private fields on the wire."""
 
-    def __init__(self, envelope: dict[str, Any], serialized_structured: str):
+    def __init__(
+        self,
+        envelope: dict[str, Any],
+        serialized_structured: str | None,
+        *,
+        raw_result: Any = None,
+        has_raw_result: bool = False,
+    ):
         super().__init__(envelope)
         self.serialized_structured = serialized_structured
+        self.raw_result = raw_result
+        self.has_raw_result = has_raw_result
 
 
 def build_tool_call_envelope(
@@ -98,10 +110,17 @@ def build_tool_call_envelope(
         }
 
     if not supports_structured_content(protocol_version):
-        return {
-            "content": [{"type": "text", "text": json.dumps(result, separators=(",", ":"))}],
+        serialized = json.dumps(result, separators=(",", ":"))
+        envelope = {
+            "content": [{"type": "text", "text": serialized}],
             "isError": False,
         }
+        return _LegacyDualPayload(
+            envelope,
+            serialized,
+            raw_result=result,
+            has_raw_result=True,
+        )
 
     is_object = isinstance(result, dict)
     structured = result if is_object else {"result": result}
@@ -115,7 +134,7 @@ def build_tool_call_envelope(
     if legacy:
         serialized_structured = text if is_object else '{"result":' + text + "}"
         return _LegacyDualPayload(envelope, serialized_structured)
-    return envelope
+    return _LegacyDualPayload(envelope, None)
 
 class McpRpcRegistry(JsonRpcRegistry):
     """JSON-RPC registry with custom error handling for MCP tools"""
@@ -133,6 +152,7 @@ class _McpSseConnection:
         self.wfile: BufferedIOBase = wfile
         self.session_id = str(uuid.uuid4())
         self.alive = True
+        self.protocol_version: str | None = None
 
     def send_event(self, event_type: str, data):
         """Send an SSE event to the client
@@ -736,6 +756,19 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             self.send_error(400, f"No active SSE connection found for session {session_id}")
             return
 
+        # Parse body once so we can inspect method and avoid double-parsing in dispatch
+        parsed_request: dict[str, Any] | None = None
+        request_method: str | None = None
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, dict):
+                parsed_request = parsed
+                method = parsed.get("method")
+                if isinstance(method, str):
+                    request_method = method
+        except Exception:
+            pass
+
         # Parse extensions from query params and store in thread-local
         extensions = self._parse_extensions(self.path)
         setattr(self.mcp_server._enabled_extensions, "data", extensions)
@@ -748,10 +781,16 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             )
         )
 
+        header_proto = (self.headers.get("Mcp-Protocol-Version") or "").strip() or None
         try:
-            # Dispatch to MCP registry
-            setattr(self.mcp_server._protocol_version, "data", "2024-11-05")
-            response = self.mcp_server.registry.dispatch(body)
+            if request_method != "initialize":
+                effective_proto = header_proto or sse_conn.protocol_version or _DEFAULT_SSE_PROTOCOL
+                setattr(self.mcp_server._protocol_version, "data", effective_proto)
+            elif header_proto is not None:
+                setattr(self.mcp_server._protocol_version, "data", header_proto)
+            # Dispatch to MCP registry (pass parsed dict to avoid second json.loads)
+            dispatch_input = parsed_request if parsed_request is not None else body
+            response = self.mcp_server.registry.dispatch(dispatch_input)
         finally:
             setattr(self.mcp_server._enabled_extensions, "data", set())
             try:
@@ -766,19 +805,19 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             # Send response via SSE event stream
             sse_conn.send_event("message", response)
 
-        # Return 202 Accepted to acknowledge POST
+        # Return 202 Accepted with empty body to acknowledge POST
         self.send_response(202)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", "0")
         self.send_cors_headers()
         self.end_headers()
-        self.wfile.write(body)
 
     def _handle_mcp_post(self, body: bytes):
+        parsed_request: dict[str, Any] | None = None
         request_method: str | None = None
         try:
             parsed = json.loads(body)
             if isinstance(parsed, dict):
+                parsed_request = parsed
                 method = parsed.get("method")
                 if isinstance(method, str):
                     request_method = method
@@ -821,10 +860,24 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             )
         )
 
-        # Dispatch to MCP registry
-        setattr(self.mcp_server._protocol_version, "data", "2025-06-18")
+        # Negotiate protocol version dynamically from request header or session state
+        header_proto = (self.headers.get("Mcp-Protocol-Version") or "").strip() or None
+        session_proto = (
+            self.mcp_server.get_http_session_protocol(mcp_session_id)
+            if mcp_session_id
+            else None
+        )
+        effective_proto: str | None = None
+        if request_method != "initialize":
+            effective_proto = header_proto or session_proto or _DEFAULT_HTTP_PROTOCOL
+            setattr(self.mcp_server._protocol_version, "data", effective_proto)
+        elif header_proto is not None:
+            setattr(self.mcp_server._protocol_version, "data", header_proto)
+
         try:
-            response = self.mcp_server.registry.dispatch(body)
+            dispatch_input = parsed_request if parsed_request is not None else body
+            response = self.mcp_server.registry.dispatch(dispatch_input)
+            negotiated_proto = getattr(self.mcp_server._protocol_version, "data", None) or effective_proto
         finally:
             setattr(self.mcp_server._enabled_extensions, "data", set())
             try:
@@ -840,6 +893,8 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             if mcp_session_id is not None:
                 self.send_header("Mcp-Session-Id", mcp_session_id)
+            if negotiated_proto is not None:
+                self.send_header("Mcp-Protocol-Version", negotiated_proto)
             self.send_cors_headers()
             self.end_headers()
             self.wfile.write(body)
@@ -865,11 +920,13 @@ class McpServer:
         self._running = False
         self._sse_connections: dict[str, _McpSseConnection] = {}
         self._http_sessions: dict[str, float] = {}
+        self._http_session_protocols: dict[str, str] = {}
         self._http_sessions_lock = threading.Lock()
         self._http_connections: set[socket.socket] = set()
         self._http_connections_lock = threading.Lock()
         self.http_session_ttl_sec = 24 * 60 * 60
         self.http_session_max_count = 4096
+        self.resource_output_limit_max_chars = RESOURCE_OUTPUT_LIMIT_MAX_CHARS
         self._protocol_version = threading.local()
         self._stdio_protocol_version: str | None = None
         self._transport_session_id = threading.local()
@@ -1079,18 +1136,23 @@ class McpServer:
                     pass
             write_response(response)
 
-        def is_async_stdio_method(raw_request: bytes) -> bool:
+        def classify_stdio_request(raw_request: bytes) -> tuple[dict[str, Any] | bytes, str | None]:
             try:
                 parsed = json.loads(raw_request)
             except Exception:
-                return False
+                return raw_request, None
             if not isinstance(parsed, dict):
-                return False
-            return parsed.get("method") == "tools/call"
+                return raw_request, None
+            method = parsed.get("method")
+            return parsed, method if isinstance(method, str) else None
 
         executor = ThreadPoolExecutor(
             max_workers=max(1, max_workers),
             thread_name_prefix="mcp-stdio",
+        )
+        cancel_executor = ThreadPoolExecutor(
+            max_workers=4,
+            thread_name_prefix="mcp-stdio-cancel",
         )
         try:
             while not broken_pipe.is_set():
@@ -1106,11 +1168,12 @@ class McpServer:
 
                     current_extensions = set(getattr(self._enabled_extensions, "data", set()))
                     current_proto = self._stdio_protocol_version
+                    dispatch_payload, method = classify_stdio_request(request)
 
-                    if is_async_stdio_method(request):
+                    if method == "tools/call":
                         fut = executor.submit(
                             dispatch_with_context,
-                            request,
+                            dispatch_payload,
                             current_extensions,
                             current_proto,
                         )
@@ -1122,12 +1185,19 @@ class McpServer:
                                 in_flight.discard(f)
 
                         fut.add_done_callback(_done)
+                    elif method == "notifications/cancelled":
+                        cancel_executor.submit(
+                            dispatch_with_context,
+                            dispatch_payload,
+                            current_extensions,
+                            current_proto,
+                        )
                     else:
                         setattr(self._transport_session_id, "data", "stdio:default")
                         if current_proto is not None:
                             setattr(self._protocol_version, "data", current_proto)
                         try:
-                            response = self.registry.dispatch(request)
+                            response = self.registry.dispatch(dispatch_payload)
                         finally:
                             setattr(self._transport_session_id, "data", None)
                             try:
@@ -1139,6 +1209,7 @@ class McpServer:
                     broken_pipe.set()
                     break
         finally:
+            cancel_executor.shutdown(wait=False)
             executor.shutdown(wait=not broken_pipe.is_set())
 
     def get_current_transport_session_id(self) -> str | None:
@@ -1154,11 +1225,21 @@ class McpServer:
             ]
             for session_id in expired:
                 self._http_sessions.pop(session_id, None)
+                self._http_session_protocols.pop(session_id, None)
 
         if self.http_session_max_count > 0:
             while len(self._http_sessions) > self.http_session_max_count:
                 oldest = next(iter(self._http_sessions))
                 self._http_sessions.pop(oldest, None)
+                self._http_session_protocols.pop(oldest, None)
+
+    def set_http_session_protocol(self, session_id: str, version: str) -> None:
+        with self._http_sessions_lock:
+            self._http_session_protocols[session_id] = version
+
+    def get_http_session_protocol(self, session_id: str) -> str | None:
+        with self._http_sessions_lock:
+            return self._http_session_protocols.get(session_id)
 
     def register_http_session(self, session_id: str) -> None:
         now = time.monotonic()
@@ -1188,9 +1269,20 @@ class McpServer:
 
     def _mcp_initialize(self, protocolVersion: str, capabilities: dict, clientInfo: dict, _meta: dict | None = None) -> dict:
         """MCP initialize method"""
-        negotiated = getattr(self._protocol_version, "data", None) or protocolVersion
-        if self.get_current_transport_session_id() == "stdio:default":
+        negotiated = protocolVersion or getattr(self._protocol_version, "data", None) or _DEFAULT_HTTP_PROTOCOL
+        setattr(self._protocol_version, "data", negotiated)
+        transport_sid = self.get_current_transport_session_id()
+        if transport_sid == "stdio:default":
             self._stdio_protocol_version = negotiated
+        elif transport_sid and transport_sid.startswith("http:"):
+            http_sid = transport_sid[len("http:"):]
+            if http_sid and http_sid != "anonymous":
+                self.set_http_session_protocol(http_sid, negotiated)
+        elif transport_sid and transport_sid.startswith("sse:"):
+            sse_sid = transport_sid[len("sse:"):]
+            sse_conn = self._sse_connections.get(sse_sid)
+            if sse_conn is not None:
+                sse_conn.protocol_version = negotiated
         return {
             "protocolVersion": negotiated,
             "capabilities": {
@@ -1338,7 +1430,14 @@ class McpServer:
         with self._resource_regex_cache_lock:
             compiled = self._resource_regex_cache.get(pattern)
             if compiled is None:
-                regex_pattern = re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", pattern)
+                parts: list[str] = []
+                last_end = 0
+                for match in re.finditer(r"\{(\w+)\}", pattern):
+                    parts.append(re.escape(pattern[last_end:match.start()]))
+                    parts.append(f"(?P<{match.group(1)}>[^/]+)")
+                    last_end = match.end()
+                parts.append(re.escape(pattern[last_end:]))
+                regex_pattern = "".join(parts)
                 compiled = re.compile(f"^{regex_pattern}$")
                 self._resource_regex_cache[pattern] = compiled
             return compiled
@@ -1363,37 +1462,35 @@ class McpServer:
 
                 if tool_response and "error" in tool_response:
                     error = tool_response["error"]
-                    return {
-                        "contents": [{
-                            "uri": uri,
-                            "mimeType": "application/json",
-                            "text": json.dumps({"error": error.get("message", "Unknown error")}, separators=(",", ":")),
-                        }],
-                        "isError": True,
-                    }
+                    raise JsonRpcException(
+                        -32002,
+                        error.get("message", f"Failed to read resource: {uri}"),
+                        {"uri": uri},
+                    )
 
                 result = tool_response.get("result") if tool_response else None
+                text = json.dumps(result, separators=(",", ":"))
+                max_chars = self.resource_output_limit_max_chars
+                if max_chars > 0 and len(text) > max_chars:
+                    total_chars = len(text)
+                    suffix = f"... [truncated {total_chars} chars total]"
+                    keep = max(0, max_chars - len(suffix))
+                    text = text[:keep] + suffix
                 return {
                     "contents": [{
                         "uri": uri,
                         "mimeType": "application/json",
-                        "text": json.dumps(result, separators=(",", ":")),
+                        "text": text,
                     }]
                 }
 
         # No matching resource found
         available: list[str] = [getattr(f, "__resource_uri__") for f in self.resources.methods.values()]
-        return {
-            "contents": [{
-                "uri": uri,
-                "mimeType": "application/json",
-                "text": json.dumps({
-                    "error": f"Resource not found: {uri}",
-                    "available_patterns": available,
-                }, separators=(",", ":")),
-            }],
-            "isError": True,
-        }
+        raise JsonRpcException(
+            -32002,
+            f"Resource not found: {uri}",
+            {"uri": uri, "available_patterns": available},
+        )
 
     def _mcp_prompts_list(self, _meta: dict | None = None) -> dict:
         """MCP prompts/list method"""
@@ -1505,6 +1602,31 @@ class McpServer:
         # NotRequired[T]
         if origin is NotRequired:
             return self._type_to_json_schema(get_args(py_type)[0])
+
+        # Literal[v1, v2, ...]
+        if origin is Literal:
+            values = list(get_args(py_type))
+            literal_schema: dict[str, Any] = {"enum": values}
+            if values:
+                def _literal_prim_type(v: Any) -> str | None:
+                    if v is None:
+                        return "null"
+                    if isinstance(v, bool):
+                        return "boolean"
+                    if isinstance(v, int):
+                        return "integer"
+                    if isinstance(v, float):
+                        return "number"
+                    if isinstance(v, str):
+                        return "string"
+                    return None
+
+                prim_types = {_literal_prim_type(v) for v in values}
+                if len(prim_types) == 1:
+                    sole_type = next(iter(prim_types))
+                    if sole_type is not None:
+                        literal_schema["type"] = sole_type
+            return literal_schema
 
         # Union[Ts..], Optional[T] and T1 | T2
         if origin in (Union, UnionType):

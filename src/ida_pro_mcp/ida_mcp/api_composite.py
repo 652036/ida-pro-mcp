@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Annotated, Any, TypedDict
 
-from .rpc import tool, unsafe
+from .rpc import ToolErrorResult, tool, unsafe
 from .sync import idasync, tool_timeout, IDAError
 from .utils import (
     parse_address,
@@ -299,7 +299,7 @@ def analyze_function(
     try:
         ea = _resolve_addr(addr)
     except IDAError as exc:
-        return {"addr": addr, "error": str(exc)}
+        return ToolErrorResult({"addr": addr, "error": str(exc)})
 
     return _analyze_function_internal(ea, include_asm=include_asm)
 
@@ -322,14 +322,14 @@ def analyze_component(
 
     raw = normalize_list_input(addrs)
     if not raw:
-        return {"error": "Empty address list"}
+        return ToolErrorResult({"error": "Empty address list"})
 
     ea_map: dict[int, str] = {}
     for a in raw:
         try:
             ea_map[_resolve_addr(a)] = a
         except IDAError:
-            return {"error": f"Cannot resolve address: {a!r}"}
+            return ToolErrorResult({"error": f"Cannot resolve address: {a!r}"})
 
     ea_set = set(ea_map.keys())
 
@@ -449,9 +449,9 @@ _VALID_ACTIONS = frozenset({"rename_func", "set_type", "set_comment"})
 
 
 class DiffBeforeAfterActionArgs(TypedDict, total=False):
-    name: str
-    type: str
-    comment: str
+    name: Annotated[str, "New function name (used when action='rename_func')"]
+    type: Annotated[str, "New C function prototype declaration (used when action='set_type')"]
+    comment: Annotated[str, "Comment text to set on the function (used when action='set_comment')"]
 
 
 @tool
@@ -476,16 +476,16 @@ def diff_before_after(
     import ida_typeinf
 
     if action not in _VALID_ACTIONS:
-        return {"error": f"Invalid action {action!r}. Must be one of: {', '.join(sorted(_VALID_ACTIONS))}"}
+        return ToolErrorResult({"error": f"Invalid action {action!r}. Must be one of: {', '.join(sorted(_VALID_ACTIONS))}"})
 
     try:
         ea = _resolve_addr(addr)
     except IDAError as exc:
-        return {"error": str(exc)}
+        return ToolErrorResult({"error": str(exc)})
 
     func = idaapi.get_func(ea)
     if func is None:
-        return {"error": f"No function at {hex(ea)}"}
+        return ToolErrorResult({"error": f"No function at {hex(ea)}"})
 
     # --- Before ---
     before, _ = decompile_function_safe(ea)
@@ -496,46 +496,46 @@ def diff_before_after(
         if action == "rename_func":
             name = action_args.get("name")
             if not name:
-                return {"error": "action_args must contain 'name'"}
+                return ToolErrorResult({"error": "action_args must contain 'name'"})
             from .api_modify import rename_at_ea
 
             ok, err = rename_at_ea(ea, name)
             if not ok:
-                return {"error": err or f"set_name failed for {name!r}"}
+                return ToolErrorResult({"error": err or f"set_name failed for {name!r}"})
             applied = f"Renamed to {name!r}"
 
         elif action == "set_type":
             type_str = action_args.get("type")
             if not type_str:
-                return {"error": "action_args must contain 'type'"}
+                return ToolErrorResult({"error": "action_args must contain 'type'"})
             from .api_types import _parse_function_tinfo
 
             try:
                 tif = _parse_function_tinfo(type_str)
             except ValueError as exc:
-                return {"error": str(exc)}
+                return ToolErrorResult({"error": str(exc)})
             ok = ida_typeinf.apply_tinfo(ea, tif, ida_typeinf.TINFO_DEFINITE)
             if not ok:
-                return {
+                return ToolErrorResult({
                     "error": (
                         f"Failed to apply function type at {hex(ea)} for signature "
                         f"{type_str!r}; ensure all referenced types are declared in the "
                         "local type library"
                     )
-                }
+                })
             applied = f"Set type to {type_str!r}"
 
         elif action == "set_comment":
             comment = action_args.get("comment")
             if comment is None:
-                return {"error": "action_args must contain 'comment'"}
+                return ToolErrorResult({"error": "action_args must contain 'comment'"})
             idaapi.set_cmt(ea, comment, False)
             applied = f"Set comment: {comment!r}"
 
         else:
-            return {"error": f"Unhandled action {action!r}"}
+            return ToolErrorResult({"error": f"Unhandled action {action!r}"})
     except Exception as exc:
-        return {"error": f"Action {action!r} failed: {exc}"}
+        return ToolErrorResult({"error": f"Action {action!r} failed: {exc}"})
 
     # --- After (invalidate Hex-Rays cache so we see the change) ---
     ida_hexrays.mark_cfunc_dirty(ea)
@@ -581,12 +581,12 @@ def trace_data_flow(
     from collections import deque
 
     if direction not in ("forward", "backward"):
-        return {"error": f"direction must be 'forward' or 'backward', got {direction!r}"}
+        return ToolErrorResult({"error": f"direction must be 'forward' or 'backward', got {direction!r}"})
 
     try:
         start_ea = _resolve_addr(addr)
     except IDAError as exc:
-        return {"error": str(exc)}
+        return ToolErrorResult({"error": str(exc)})
 
     if max_depth < 1:
         max_depth = 1
