@@ -584,21 +584,75 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                     self.tags: list[tuple[str, dict[str, str | None]]] = []
                     self.text_by_id: dict[str, list[str]] = {}
                     self.legend_texts: list[str] = []
+                    self.legends: list[str] = []
                     self.labels_by_for: dict[str, list[str]] = {}
+                    self.aria_hidden_texts: list[str] = []
+                    self.visible_texts: list[str] = []
+                    self.unsafe_badge_texts: list[str] = []
+                    self.fieldset_tags: list[list[tuple[str, dict[str, str | None]]]] = []
+                    self.tool_label_info: list[dict[str, object]] = []
                     self._stack: list[tuple[str, dict[str, str | None]]] = []
+                    self._current_legend: list[str] | None = None
+                    self._current_fieldset_idx: int | None = None
+                    self._current_tool_label: dict[str, object] | None = None
 
                 def handle_starttag(self, tag, attrs):
                     attr_map = dict(attrs)
                     self.tags.append((tag, attr_map))
                     self._stack.append((tag, attr_map))
+                    if tag == "fieldset":
+                        self.fieldset_tags.append([])
+                        self._current_fieldset_idx = len(self.fieldset_tags) - 1
+                    elif self._current_fieldset_idx is not None:
+                        self.fieldset_tags[self._current_fieldset_idx].append(
+                            (tag, attr_map)
+                        )
+                    if tag == "legend":
+                        self._current_legend = []
+                    if tag == "label" and attr_map.get("class") == "tool-option":
+                        self._current_tool_label = {
+                            "tool_name": None,
+                            "has_unsafe_badge": False,
+                            "visible_text": [],
+                        }
+                        self.tool_label_info.append(self._current_tool_label)
+                    elif self._current_tool_label is not None:
+                        if tag == "input" and "data-tool" in attr_map:
+                            self._current_tool_label["tool_name"] = attr_map.get("name")
+                        if tag == "span" and attr_map.get("class") == "unsafe-badge":
+                            self._current_tool_label["has_unsafe_badge"] = True
 
                 def handle_endtag(self, tag):
+                    if tag == "legend" and self._current_legend is not None:
+                        self.legends.append("".join(self._current_legend).strip())
+                        self._current_legend = None
+                    if tag == "fieldset":
+                        self._current_fieldset_idx = None
+                    if tag == "label" and self._current_tool_label is not None:
+                        self._current_tool_label = None
                     for idx in range(len(self._stack) - 1, -1, -1):
                         if self._stack[idx][0] == tag:
                             del self._stack[idx:]
                             break
 
                 def handle_data(self, data):
+                    in_aria_hidden = any(
+                        attr_map.get("aria-hidden") == "true"
+                        for _, attr_map in self._stack
+                    )
+                    if in_aria_hidden:
+                        self.aria_hidden_texts.append(data)
+                    else:
+                        self.visible_texts.append(data)
+                        if self._current_tool_label is not None:
+                            self._current_tool_label["visible_text"].append(data)
+                    if any(
+                        t == "span" and attr_map.get("class") == "unsafe-badge"
+                        for t, attr_map in self._stack
+                    ) and not in_aria_hidden:
+                        self.unsafe_badge_texts.append(data)
+                    if self._current_legend is not None:
+                        self._current_legend.append(data)
                     for tag, attr_map in self._stack:
                         if tag == "legend":
                             self.legend_texts.append(data)
@@ -616,9 +670,44 @@ class RpcAndHttpCacheTests(unittest.TestCase):
             self.assertEqual(html_tags[0].get("lang"), "en")
             self.assertTrue(any(tag == "main" for tag, _ in parser.tags))
 
-            # SC 1.3.1 & SC 2.1.1: <fieldset>/<legend> and inline aria-describedby descriptions (no hover tooltips)
-            self.assertTrue(any(tag == "fieldset" for tag, _ in parser.tags))
-            self.assertIn("API Access", "".join(parser.legend_texts).strip())
+            # SC 1.3.1 & SC 2.1.1: <fieldset>/<legend> for API Access and Enabled Tools,
+            # and inline aria-describedby descriptions (no hover tooltips)
+            self.assertEqual(parser.legends, ["API Access", "Enabled Tools"])
+            self.assertEqual(len(parser.fieldset_tags), 2)
+            enabled_tools_tags = parser.fieldset_tags[1]
+            # Export link, quick-select buttons, and tool checkboxes live inside Enabled Tools <fieldset>
+            self.assertTrue(
+                any(
+                    tag == "a" and attrs.get("href") == "/profile.txt"
+                    for tag, attrs in enabled_tools_tags
+                )
+            )
+            self.assertEqual(
+                {
+                    attrs.get("name")
+                    for tag, attrs in enabled_tools_tags
+                    if tag == "input"
+                    and attrs.get("type") == "checkbox"
+                    and "data-tool" in attrs
+                },
+                {"decompile", "py_eval"},
+            )
+            self.assertEqual(
+                sum(
+                    1
+                    for tag, attrs in enabled_tools_tags
+                    if tag == "button" and attrs.get("type") == "button"
+                ),
+                6,
+            )
+            # Save submit buttons stay outside </fieldset>
+            self.assertFalse(
+                any(
+                    tag == "input" and attrs.get("type") == "submit"
+                    for fs in parser.fieldset_tags
+                    for tag, attrs in fs
+                )
+            )
             self.assertFalse(
                 any(
                     tag == "span" and (attrs.get("class") == "tooltip" or "title" in attrs)
@@ -645,6 +734,19 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                 self.assertTrue("".join(parser.text_by_id.get(desc_id, [])).strip())
                 if radio.get("value") == "local":
                     self.assertIn("checked", radio)
+
+            # SC 1.1.1 & SC 1.3.1: Decorative emojis are aria-hidden; unsafe tools have explicit Unsafe badge
+            hidden_joined = "".join(parser.aria_hidden_texts)
+            visible_joined = "".join(parser.visible_texts)
+            for emoji in ("⛔", "🏠", "🔒", "⚠️"):
+                self.assertIn(emoji, hidden_joined)
+                self.assertNotIn(emoji, visible_joined)
+            self.assertEqual(len(parser.tool_label_info), 2)
+            by_tool = {entry["tool_name"]: entry for entry in parser.tool_label_info}
+            self.assertTrue(by_tool["py_eval"]["has_unsafe_badge"])
+            self.assertIn("Unsafe", "".join(by_tool["py_eval"]["visible_text"]))
+            self.assertFalse(by_tool["decompile"]["has_unsafe_badge"])
+            self.assertNotIn("Unsafe", "".join(by_tool["decompile"]["visible_text"]))
 
             # SC 4.1.2: Quick-select controls are native <button type="button">, never <a href="#">
             self.assertFalse(
@@ -683,8 +785,18 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                 "".join(parser.text_by_id.get(help_id, [])),
             )
 
-            # SC 1.4.3 & SC 2.4.7: Dark-mode contrast tokens and :focus-visible outlines
+            # SC 1.4.3, SC 1.4.11 & SC 2.4.7: Contrast tokens, color-scheme, forced-colors border, and :focus-visible
             for expected_css in (
+                "color-scheme: light dark;",
+                "--secondary-border: #6e7781;",
+                "--secondary-border: #8c959f;",
+                "--unsafe-text: #8a3c00;",
+                "--unsafe-bg: #fff4e5;",
+                "--unsafe-border: #b25e09;",
+                "--unsafe-text: #ffd199;",
+                "--unsafe-bg: #3d2600;",
+                "--unsafe-border: #d9822b;",
+                "border: 1px solid transparent;",
                 "#7cc4ff",
                 "#b8a4ff",
                 "#0052cc",
@@ -694,6 +806,10 @@ class RpcAndHttpCacheTests(unittest.TestCase):
             ):
                 self.assertIn(expected_css, html_body)
             self.assertRegex(html_body, r"textarea::placeholder\s*\{\s*color: var\(--muted\);")
+            self.assertRegex(
+                html_body,
+                r'input\[type="submit"\]\s*\{[^}]*border:\s*1px solid transparent;',
+            )
 
             # Form contract preserved for POST /config
             forms = [attrs for tag, attrs in parser.tags if tag == "form"]
