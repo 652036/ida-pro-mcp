@@ -6,8 +6,12 @@ from .mcp import (
     McpToolError,
     McpServer,
     McpHttpRequestHandler,
+    ToolErrorResult,
+    build_tool_call_envelope,
+    format_tool_content_summary,
     get_current_request_external_base_url,
     set_current_request_external_base_url,
+    supports_structured_content,
 )
 
 __all__ = [
@@ -16,6 +20,10 @@ __all__ = [
     "McpToolError",
     "McpServer",
     "McpHttpRequestHandler",
+    "ToolErrorResult",
+    "build_tool_call_envelope",
+    "format_tool_content_summary",
     "get_current_request_external_base_url",
     "set_current_request_external_base_url",
+    "supports_structured_content",
 ]

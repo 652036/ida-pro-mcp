@@ -603,7 +603,10 @@ def dbg_delete_bp(
 @tool
 @idasync
 def dbg_toggle_bp(
-    items: list[BreakpointOp] | BreakpointOp,
+    items: Annotated[
+        list[BreakpointOp] | BreakpointOp,
+        "Breakpoint toggle operations ({addr, enabled}) or list of operations",
+    ],
 ) -> list[BreakpointResult]:
     """Enable or disable existing breakpoints in batch."""
 
@@ -636,7 +639,10 @@ def dbg_toggle_bp(
 @tool
 @idasync
 def dbg_set_bp_condition(
-    items: list[BreakpointConditionOp] | BreakpointConditionOp,
+    items: Annotated[
+        list[BreakpointConditionOp] | BreakpointConditionOp,
+        "Breakpoint condition operations ({addr, condition, language, low_level})",
+    ],
 ) -> list[BreakpointResult]:
     """Set or clear breakpoint conditions in batch."""
 
@@ -923,23 +929,50 @@ def dbg_stacktrace() -> list[StackFrameInfo]:
 # ============================================================================
 
 
+_DEFAULT_MAX_DBG_READ_BYTES = 1024 * 1024  # 1 MiB
+
+
+def _get_max_dbg_read_bytes() -> int:
+    import os
+
+    raw = os.environ.get("IDA_MCP_MAX_DBG_READ_BYTES", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_DBG_READ_BYTES
+    try:
+        val = int(raw)
+        return val if val > 0 else _DEFAULT_MAX_DBG_READ_BYTES
+    except ValueError:
+        return _DEFAULT_MAX_DBG_READ_BYTES
+
+
 @ext("dbg")
 @unsafe
 @tool
 @idasync
 def dbg_read(
-    regions: list[MemoryRead] | MemoryRead,
+    regions: Annotated[
+        list[MemoryRead] | MemoryRead,
+        "Debuggee memory read requests ({addr, size}) or list of requests",
+    ],
 ) -> list[DebugMemoryReadResult]:
     """Read debuggee memory from one or more regions."""
 
     regions = normalize_dict_list(regions)
     dbg_ensure_active()
+    max_read_bytes = _get_max_dbg_read_bytes()
     results = []
 
     for region in regions:
         try:
             addr = parse_address(region["addr"])
             size = region["size"]
+            if size < 0:
+                raise ValueError(f"Invalid size: {size} (must be non-negative)")
+            if size > max_read_bytes:
+                raise ValueError(
+                    f"Requested size {size} exceeds maximum {max_read_bytes} bytes "
+                    "(configure via IDA_MCP_MAX_DBG_READ_BYTES)"
+                )
 
             data = idaapi.dbg_read_memory(addr, size)
             if data:
@@ -974,7 +1007,10 @@ def dbg_read(
 @tool
 @idasync
 def dbg_write(
-    regions: list[MemoryPatch] | MemoryPatch,
+    regions: Annotated[
+        list[MemoryPatch] | MemoryPatch,
+        "Debuggee memory write requests ({addr, data}) with hex byte strings",
+    ],
 ) -> list[DebugMemoryWriteResult]:
     """Write bytes to debuggee memory regions."""
 

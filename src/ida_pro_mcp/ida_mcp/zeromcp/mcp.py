@@ -1,3 +1,4 @@
+import os
 import re
 import select
 import socket
@@ -10,6 +11,7 @@ import ipaddress
 import inspect
 import logging
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer, HTTPServer
 from typing import Any, Callable, Union, Annotated, BinaryIO, NotRequired, get_origin, get_args, get_type_hints, is_typeddict
 from types import UnionType
@@ -31,6 +33,78 @@ _request_context = threading.local()
 class McpToolError(Exception):
     def __init__(self, message: str):
         super().__init__(message)
+
+
+class ToolErrorResult(dict):
+    """Dict subclass marking a single-result tool payload as a runtime error (isError: true)."""
+
+
+_STRUCTURED_CONTENT_MIN_PROTOCOL = "2025-06-18"
+_LEGACY_DUAL_PAYLOAD_ENV = "IDA_MCP_LEGACY_DUAL_PAYLOAD"
+
+
+def _legacy_dual_payload_enabled() -> bool:
+    val = os.getenv(_LEGACY_DUAL_PAYLOAD_ENV, "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
+
+def supports_structured_content(protocol_version: str | None) -> bool:
+    """Return True when the active MCP protocol version supports structuredContent."""
+    if not protocol_version:
+        return True
+    return str(protocol_version) >= _STRUCTURED_CONTENT_MIN_PROTOCOL
+
+
+def format_tool_content_summary(result: Any, *, truncated: bool = False) -> str:
+    """Build a compact text summary for content[0].text without duplicating structuredContent."""
+    prefix = "Truncated structured result" if truncated else "Structured result"
+    if isinstance(result, dict):
+        return f"{prefix} ({len(result)} fields) returned in structuredContent."
+    if isinstance(result, list):
+        return f"{prefix} ({len(result)} items) returned in structuredContent."
+    if result is None:
+        return "null"
+    if isinstance(result, (bool, int, float)):
+        return json.dumps(result)
+    if isinstance(result, str) and len(result) <= 120:
+        return result
+    return f"{prefix} returned in structuredContent."
+
+
+def build_tool_call_envelope(
+    result: Any,
+    *,
+    protocol_version: str | None = None,
+    is_error: bool = False,
+) -> dict[str, Any]:
+    """Build an MCP CallToolResult envelope without duplicating full JSON payloads."""
+    if is_error:
+        text = (
+            result
+            if isinstance(result, str)
+            else json.dumps(result, separators=(",", ":"))
+        )
+        return {
+            "content": [{"type": "text", "text": text}],
+            "isError": True,
+        }
+
+    if not supports_structured_content(protocol_version):
+        return {
+            "content": [{"type": "text", "text": json.dumps(result, separators=(",", ":"))}],
+            "isError": False,
+        }
+
+    structured = result if isinstance(result, dict) else {"result": result}
+    if _legacy_dual_payload_enabled():
+        text = json.dumps(result, separators=(",", ":"))
+    else:
+        text = format_tool_content_summary(result)
+    return {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": structured,
+        "isError": False,
+    }
 
 class McpRpcRegistry(JsonRpcRegistry):
     """JSON-RPC registry with custom error handling for MCP tools"""
@@ -669,7 +743,10 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             response = self.mcp_server.registry.dispatch(body)
         finally:
             setattr(self.mcp_server._enabled_extensions, "data", set())
-            setattr(self.mcp_server._protocol_version, "data", None)
+            try:
+                delattr(self.mcp_server._protocol_version, "data")
+            except AttributeError:
+                pass
             setattr(self.mcp_server._transport_session_id, "data", None)
             set_current_request_external_base_url(None)
 
@@ -739,7 +816,10 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             response = self.mcp_server.registry.dispatch(body)
         finally:
             setattr(self.mcp_server._enabled_extensions, "data", set())
-            setattr(self.mcp_server._protocol_version, "data", None)
+            try:
+                delattr(self.mcp_server._protocol_version, "data")
+            except AttributeError:
+                pass
             setattr(self.mcp_server._transport_session_id, "data", None)
             set_current_request_external_base_url(None)
 
@@ -780,9 +860,12 @@ class McpServer:
         self.http_session_ttl_sec = 24 * 60 * 60
         self.http_session_max_count = 4096
         self._protocol_version = threading.local()
+        self._stdio_protocol_version: str | None = None
         self._transport_session_id = threading.local()
         self._enabled_extensions = threading.local()  # set[str] per request
         self._extensions_registry = extensions if extensions is not None else {}  # group -> set of tool names
+        self._tool_schema_cache: dict[str, tuple[Callable, dict[str, Any]]] = {}
+        self._tool_schema_cache_lock = threading.Lock()
         self.require_streamable_http_session = False
 
         # Register MCP protocol methods with correct names
@@ -823,6 +906,8 @@ class McpServer:
                 pass
 
     def tool(self, func: Callable) -> Callable:
+        with self._tool_schema_cache_lock:
+            self._tool_schema_cache.pop(func.__name__, None)
         return self.tools.method(func)
 
     def resource(self, uri: str) -> Callable[[Callable], Callable]:
@@ -929,30 +1014,117 @@ class McpServer:
 
         logger.info("[MCP] Server stopped")
 
-    def stdio(self, stdin: BinaryIO | None = None, stdout: BinaryIO | None = None):
+    def stdio(
+        self,
+        stdin: BinaryIO | None = None,
+        stdout: BinaryIO | None = None,
+        *,
+        max_workers: int = 8,
+    ):
         stdin = stdin or sys.stdin.buffer
         stdout = stdout or sys.stdout.buffer
-        while True:
-            try:
-                request = stdin.readline()
-                if not request: # EOF
-                    break
+        stdout_lock = threading.Lock()
+        broken_pipe = threading.Event()
+        in_flight: set[Future] = set()
+        in_flight_lock = threading.Lock()
 
-                # Strip whitespace (trailing newline) before parsing
-                request = request.strip()
-                if not request:
-                    continue
-
-                setattr(self._transport_session_id, "data", "stdio:default")
+        def write_response(response: dict[str, Any] | None) -> None:
+            if response is None or broken_pipe.is_set():
+                return
+            line = json.dumps(response).encode("utf-8") + b"\n"
+            with stdout_lock:
+                if broken_pipe.is_set():
+                    return
                 try:
-                    response = self.registry.dispatch(request)
-                finally:
-                    setattr(self._transport_session_id, "data", None)
-                if response is not None:
-                    stdout.write(json.dumps(response).encode("utf-8") + b"\n")
+                    stdout.write(line)
                     stdout.flush()
-            except (BrokenPipeError, KeyboardInterrupt): # Client disconnected
-                break
+                except BrokenPipeError:
+                    broken_pipe.set()
+
+        def dispatch_with_context(
+            req: bytes | dict[str, Any],
+            extensions: set[str],
+            proto_version: str | None,
+        ) -> None:
+            setattr(self._transport_session_id, "data", "stdio:default")
+            setattr(self._enabled_extensions, "data", set(extensions))
+            if proto_version is not None:
+                setattr(self._protocol_version, "data", proto_version)
+            try:
+                response = self.registry.dispatch(req)
+            except Exception:
+                logger.exception("[MCP] Unhandled stdio dispatch error")
+                return
+            finally:
+                setattr(self._transport_session_id, "data", None)
+                setattr(self._enabled_extensions, "data", set())
+                try:
+                    delattr(self._protocol_version, "data")
+                except AttributeError:
+                    pass
+            write_response(response)
+
+        def is_async_stdio_method(raw_request: bytes) -> bool:
+            try:
+                parsed = json.loads(raw_request)
+            except Exception:
+                return False
+            if not isinstance(parsed, dict):
+                return False
+            return parsed.get("method") == "tools/call"
+
+        executor = ThreadPoolExecutor(
+            max_workers=max(1, max_workers),
+            thread_name_prefix="mcp-stdio",
+        )
+        try:
+            while not broken_pipe.is_set():
+                try:
+                    request = stdin.readline()
+                    if not request:  # EOF
+                        break
+
+                    # Strip whitespace (trailing newline) before parsing
+                    request = request.strip()
+                    if not request:
+                        continue
+
+                    current_extensions = set(getattr(self._enabled_extensions, "data", set()))
+                    current_proto = self._stdio_protocol_version
+
+                    if is_async_stdio_method(request):
+                        fut = executor.submit(
+                            dispatch_with_context,
+                            request,
+                            current_extensions,
+                            current_proto,
+                        )
+                        with in_flight_lock:
+                            in_flight.add(fut)
+
+                        def _done(f: Future) -> None:
+                            with in_flight_lock:
+                                in_flight.discard(f)
+
+                        fut.add_done_callback(_done)
+                    else:
+                        setattr(self._transport_session_id, "data", "stdio:default")
+                        if current_proto is not None:
+                            setattr(self._protocol_version, "data", current_proto)
+                        try:
+                            response = self.registry.dispatch(request)
+                        finally:
+                            setattr(self._transport_session_id, "data", None)
+                            try:
+                                delattr(self._protocol_version, "data")
+                            except AttributeError:
+                                pass
+                        write_response(response)
+                except (BrokenPipeError, KeyboardInterrupt):  # Client disconnected
+                    broken_pipe.set()
+                    break
+        finally:
+            executor.shutdown(wait=not broken_pipe.is_set())
 
     def get_current_transport_session_id(self) -> str | None:
         return getattr(self._transport_session_id, "data", None)
@@ -1001,8 +1173,11 @@ class McpServer:
 
     def _mcp_initialize(self, protocolVersion: str, capabilities: dict, clientInfo: dict, _meta: dict | None = None) -> dict:
         """MCP initialize method"""
+        negotiated = getattr(self._protocol_version, "data", None) or protocolVersion
+        if self.get_current_transport_session_id() == "stdio:default":
+            self._stdio_protocol_version = negotiated
         return {
-            "protocolVersion": getattr(self._protocol_version, "data", protocolVersion),
+            "protocolVersion": negotiated,
             "capabilities": {
                 "tools": {},
                 "resources": {
@@ -1017,6 +1192,16 @@ class McpServer:
             },
         }
 
+    def _get_cached_tool_schema(self, func_name: str, func: Callable) -> dict[str, Any]:
+        with self._tool_schema_cache_lock:
+            cached = self._tool_schema_cache.get(func_name)
+            if cached is not None and cached[0] is func:
+                return cached[1]
+        schema = self._generate_tool_schema(func_name, func)
+        with self._tool_schema_cache_lock:
+            self._tool_schema_cache[func_name] = (func, schema)
+        return schema
+
     def _mcp_tools_list(self, _meta: dict | None = None) -> dict:
         """MCP tools/list method"""
         enabled = getattr(self._enabled_extensions, "data", set())
@@ -1026,7 +1211,7 @@ class McpServer:
             tool_group = self._get_tool_extension(func_name)
             if tool_group and tool_group not in enabled:
                 continue  # Skip tools from disabled extension groups
-            tools.append(self._generate_tool_schema(func_name, func))
+            tools.append(self._get_cached_tool_schema(func_name, func))
         return {"tools": tools}
 
     def _get_tool_extension(self, func_name: str) -> str | None:
@@ -1064,17 +1249,20 @@ class McpServer:
             # Check for error response
             if tool_response and "error" in tool_response:
                 error = tool_response["error"]
+                code = error.get("code")
+                if code in (-32601, -32602):
+                    raise JsonRpcException(code, error.get("message", "Unknown error"), error.get("data"))
                 return {
                     "content": [{"type": "text", "text": error.get("message", "Unknown error")}],
                     "isError": True,
                 }
 
             result = tool_response.get("result") if tool_response else None
-            return {
-                "content": [{"type": "text", "text": json.dumps(result, separators=(",", ":"))}],
-                "structuredContent": result if isinstance(result, dict) else {"result": result},
-                "isError": False,
-            }
+            if isinstance(result, ToolErrorResult):
+                return build_tool_call_envelope(result, is_error=True)
+
+            proto_version = getattr(self._protocol_version, "data", None) or self._stdio_protocol_version
+            return build_tool_call_envelope(result, protocol_version=proto_version)
         finally:
             if request_id is not None:
                 unregister_pending_request(request_id)
@@ -1317,6 +1505,10 @@ class McpServer:
                 "additionalProperties": self._type_to_json_schema(get_args(py_type)[1]),
             }
 
+        # Parameterized Generic TypedDict (e.g., Page[Function])
+        if origin is not None and is_typeddict(origin):
+            return self._typed_dict_to_schema(py_type)
+
         # TypedDict
         if is_typeddict(py_type):
             return self._typed_dict_to_schema(py_type)
@@ -1335,9 +1527,20 @@ class McpServer:
         }
 
     def _typed_dict_to_schema(self, typed_dict_class) -> dict:
-        """Convert TypedDict to JSON schema"""
-        hints = get_type_hints(typed_dict_class, include_extras=True)
-        required_keys = getattr(typed_dict_class, '__required_keys__', set(hints.keys()))
+        """Convert TypedDict (or parameterized Generic TypedDict) to JSON schema"""
+        origin = get_origin(typed_dict_class)
+        base_td = origin if origin is not None and is_typeddict(origin) else typed_dict_class
+        hints = get_type_hints(base_td, include_extras=True)
+        if origin is not None and is_typeddict(origin):
+            type_params = getattr(origin, "__parameters__", ())
+            type_args = get_args(typed_dict_class)
+            mapping = dict(zip(type_params, type_args))
+            if mapping:
+                hints = {
+                    k: JsonRpcRegistry._substitute_typevars(v, mapping)
+                    for k, v in hints.items()
+                }
+        required_keys = getattr(base_td, '__required_keys__', set(hints.keys()))
 
         return {
             "type": "object",
@@ -1381,6 +1584,7 @@ class McpServer:
                 "type": "object",
                 "properties": properties,
                 "required": required,
+                "additionalProperties": False,
             }
         }
 

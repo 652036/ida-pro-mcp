@@ -336,7 +336,10 @@ def _parse_enum_value(value: int | str | None) -> int:
 @tool
 @idasync
 def read_struct(
-    queries: list[StructRead] | StructRead,
+    queries: Annotated[
+        list[StructRead] | StructRead,
+        "Struct read queries ({addr, struct}) or list of queries",
+    ],
 ) -> list[ReadStructResult]:
     """Read struct fields from memory at address; auto-detect type when possible."""
 
@@ -1040,7 +1043,12 @@ def _apply_type_edit(edit: dict[str, Any]) -> SetTypeResult:
 
 @tool
 @idasync
-def set_type(edits: list[TypeEdit] | TypeEdit) -> list[SetTypeResult]:
+def set_type(
+    edits: Annotated[
+        list[TypeEdit] | TypeEdit,
+        "Type edit operations ({addr, ty, name, kind}) or list of edits",
+    ],
+) -> list[SetTypeResult]:
     """Apply types (function/global/local/stack)"""
     normalized_edits = normalize_dict_list(edits, _parse_addr_type_shorthand)
     return [_apply_type_edit(edit) for edit in normalized_edits]

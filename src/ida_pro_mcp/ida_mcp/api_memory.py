@@ -66,20 +66,49 @@ class IntWriteResult(TypedDict):
 # Memory Reading Operations
 # ============================================================================
 
+_DEFAULT_MAX_READ_BYTES = 1024 * 1024  # 1 MiB
+_DEFAULT_MAX_STRING_BYTES = 65536  # 64 KiB
+
+
+def _get_memory_limit(env_name: str, default: int) -> int:
+    import os
+
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
 
 @tool
 @idasync
-def get_bytes(regions: list[MemoryRead] | MemoryRead) -> list[BytesReadResult]:
+def get_bytes(
+    regions: Annotated[
+        list[MemoryRead] | MemoryRead,
+        "Memory read requests ({addr, size}) or list of requests",
+    ],
+) -> list[BytesReadResult]:
     """Read bytes from memory addresses"""
     if isinstance(regions, dict):
         regions = [regions]
 
+    max_read_bytes = _get_memory_limit("IDA_MCP_MAX_READ_BYTES", _DEFAULT_MAX_READ_BYTES)
     results = []
     for item in regions:
         addr = item.get("addr", "")
         size = item.get("size", 0)
 
         try:
+            if size < 0:
+                raise ValueError(f"Invalid size: {size} (must be non-negative)")
+            if size > max_read_bytes:
+                raise ValueError(
+                    f"Requested size {size} exceeds maximum {max_read_bytes} bytes "
+                    "(configure via IDA_MCP_MAX_READ_BYTES)"
+                )
             ea = parse_address(addr)
             raw = read_bytes_bss_safe(ea, size)
             data = " ".join(f"{x:#02x}" for x in raw)
@@ -168,6 +197,7 @@ def get_string(
 ) -> list[StringReadResult]:
     """Read strings from memory addresses"""
     addrs = normalize_list_input(addrs)
+    max_string_bytes = _get_memory_limit("IDA_MCP_MAX_STRING_BYTES", _DEFAULT_MAX_STRING_BYTES)
     results = []
 
     for addr in addrs:
@@ -179,7 +209,12 @@ def get_string(
                     {"addr": addr, "value": None, "error": "No string at address"}
                 )
                 continue
+            truncated = len(raw) > max_string_bytes
+            if truncated:
+                raw = raw[:max_string_bytes]
             value = raw.decode("utf-8", errors="replace")
+            if truncated:
+                value += f"... [truncated to {max_string_bytes} bytes]"
             results.append({"addr": addr, "value": value})
         except Exception as e:
             results.append({"addr": addr, "value": None, "error": str(e)})
@@ -263,7 +298,12 @@ def get_global_value(
 
 @tool
 @idasync
-def patch(patches: list[MemoryPatch] | MemoryPatch) -> list[PatchResult]:
+def patch(
+    patches: Annotated[
+        list[MemoryPatch] | MemoryPatch,
+        "Memory patch operations ({addr, data}) with hex byte strings",
+    ],
+) -> list[PatchResult]:
     """Patch bytes at memory addresses with hex data"""
     if isinstance(patches, dict):
         patches = [patches]

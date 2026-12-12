@@ -128,6 +128,60 @@ _persisted_locals: dict = {}
 # Python Evaluation
 # ============================================================================
 
+_DEFAULT_MAX_PY_OUTPUT_CHARS = 200000
+
+
+def _get_max_py_output_chars() -> int:
+    import os
+
+    raw = os.environ.get("IDA_MCP_MAX_PY_OUTPUT_CHARS", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_PY_OUTPUT_CHARS
+    try:
+        val = int(raw)
+        return val if val > 0 else _DEFAULT_MAX_PY_OUTPUT_CHARS
+    except ValueError:
+        return _DEFAULT_MAX_PY_OUTPUT_CHARS
+
+
+class _BoundedStringIO(io.StringIO):
+    """StringIO that caps total retained characters to prevent unbounded memory growth."""
+
+    def __init__(self, max_chars: int):
+        super().__init__()
+        self._max_chars = max_chars
+        self._written = 0
+        self._truncated = False
+
+    def write(self, s: str) -> int:
+        if self.closed:
+            return super().write(s)
+        n = len(s)
+        remaining = self._max_chars - self._written
+        if remaining > 0:
+            chunk = s[:remaining]
+            super().write(chunk)
+            self._written += len(chunk)
+            if len(chunk) < n:
+                self._truncated = True
+        else:
+            self._truncated = True
+        return n
+
+    def getvalue_bounded(self) -> str:
+        if self.closed:
+            return ""
+        text = self.getvalue()
+        if self._truncated:
+            text += f"\n... [output truncated at {self._max_chars} chars]"
+        return text
+
+
+def _cap_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + f"... [truncated at {max_chars} chars]"
+
 
 @tool
 @idasync
@@ -150,9 +204,12 @@ def py_eval(
     per call; only locals persist. Jupyter-style last-expression return:
     if the code ends with an expression, its value is returned in "result".
     """
-    # Capture stdout/stderr
-    stdout_capture = io.StringIO()
-    stderr_capture = io.StringIO()
+    from .rpc import ToolErrorResult
+
+    max_output_chars = _get_max_py_output_chars()
+    # Capture stdout/stderr with a hard character ceiling
+    stdout_capture = _BoundedStringIO(max_output_chars)
+    stderr_capture = _BoundedStringIO(max_output_chars)
     old_stdout = sys.stdout
     old_stderr = sys.stderr
 
@@ -216,11 +273,11 @@ def py_eval(
                     result_value = str(exec_locals[last_key])
 
         # Collect output
-        stdout_text = "" if stdout_capture.closed else stdout_capture.getvalue()
-        stderr_text = "" if stderr_capture.closed else stderr_capture.getvalue()
+        stdout_text = stdout_capture.getvalue_bounded()
+        stderr_text = stderr_capture.getvalue_bounded()
 
         return {
-            "result": result_value or "",
+            "result": _cap_text(result_value or "", max_output_chars),
             "stdout": stdout_text,
             "stderr": stderr_text,
         }
@@ -228,11 +285,13 @@ def py_eval(
     except Exception:
         import traceback
 
-        return {
-            "result": "",
-            "stdout": "" if stdout_capture.closed else stdout_capture.getvalue(),
-            "stderr": traceback.format_exc(),
-        }
+        return ToolErrorResult(
+            {
+                "result": "",
+                "stdout": stdout_capture.getvalue_bounded(),
+                "stderr": _cap_text(traceback.format_exc(), max_output_chars),
+            }
+        )
     finally:
         sys.stdout = old_stdout
         sys.stderr = old_stderr

@@ -1,9 +1,11 @@
 import argparse
+from collections import deque
 import http.client
 import json
 import os
 import re
 import sys
+import threading
 import traceback
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
@@ -58,6 +60,85 @@ DEFAULT_IDA_HOST = "127.0.0.1"
 DEFAULT_IDA_PORT = 13337
 IDA_HOST = DEFAULT_IDA_HOST
 IDA_PORT = DEFAULT_IDA_PORT
+_DEFAULT_PROXY_TIMEOUT_SEC = 150.0
+_PROXY_TIMEOUT_ENV = "IDA_MCP_PROXY_TIMEOUT_SEC"
+_STALE_SOCKET_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    ConnectionResetError,
+    BrokenPipeError,
+)
+
+
+def _get_proxy_timeout_seconds() -> float:
+    raw = os.environ.get(_PROXY_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_PROXY_TIMEOUT_SEC
+    try:
+        val = float(raw)
+        return val if val > 0 else _DEFAULT_PROXY_TIMEOUT_SEC
+    except ValueError:
+        return _DEFAULT_PROXY_TIMEOUT_SEC
+
+
+class _HttpConnectionPool:
+    """Thread-safe HTTP/1.1 keep-alive connection pool keyed by (host, port, timeout)."""
+
+    def __init__(self, max_per_key: int = 8):
+        self._max_per_key = max_per_key
+        self._lock = threading.Lock()
+        self._pool: dict[tuple[str, int, float | None], deque[http.client.HTTPConnection]] = {}
+
+    def acquire(
+        self, host: str, port: int, timeout: float | None
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key = (host, port, timeout)
+        expected_cls = http.client.HTTPConnection
+        with self._lock:
+            bucket = self._pool.get(key)
+            while bucket:
+                conn = bucket.popleft()
+                if type(conn) is expected_cls:
+                    return conn, True
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return expected_cls(host, port, timeout=timeout), False
+
+    def release(
+        self, host: str, port: int, timeout: float | None, conn: http.client.HTTPConnection
+    ) -> None:
+        if type(conn) is not http.client.HTTPConnection:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        key = (host, port, timeout)
+        with self._lock:
+            bucket = self._pool.setdefault(key, deque())
+            if len(bucket) < self._max_per_key:
+                bucket.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            buckets = list(self._pool.values())
+            self._pool.clear()
+        for bucket in buckets:
+            for conn in bucket:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+_http_pool = _HttpConnectionPool()
 
 mcp = McpServer("ida-pro-mcp")
 dispatch_original = mcp.registry.dispatch
@@ -75,7 +156,10 @@ def _get_proxy_request_path() -> str:
 
 def _get_proxy_request_headers() -> dict[str, str]:
     """Build proxy request headers, preserving HTTP MCP session identity."""
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "Connection": "keep-alive",
+    }
     transport_session_id = mcp.get_current_transport_session_id()
     if transport_session_id and transport_session_id.startswith("http:"):
         session_id = transport_session_id.split(":", 1)[1]
@@ -87,63 +171,133 @@ def _get_proxy_request_headers() -> dict[str, str]:
     return headers
 
 
-def _proxy_to_ida(payload: bytes | str | dict) -> dict:
+def _proxy_to_ida(payload: bytes | str | dict, *, timeout: float | None = None) -> dict | None:
     """Send a JSON-RPC request to the configured IDA instance and return the response."""
     if isinstance(payload, dict):
         payload = json.dumps(payload)
     if isinstance(payload, str):
         payload = payload.encode("utf-8")
 
-    conn = http.client.HTTPConnection(IDA_HOST, IDA_PORT, timeout=30)
-    try:
-        conn.request(
-            "POST",
-            _get_proxy_request_path(),
-            payload,
-            _get_proxy_request_headers(),
-        )
-        response = conn.getresponse()
-        raw_data = response.read().decode()
-        if response.status >= 400:
-            raise RuntimeError(
-                f"HTTP {response.status} {response.reason}: {raw_data}"
-            )
-        return json.loads(raw_data)
-    finally:
-        conn.close()
+    host = IDA_HOST
+    port = IDA_PORT
+    effective_timeout = _get_proxy_timeout_seconds() if timeout is None else timeout
+    path = _get_proxy_request_path()
+    headers = _get_proxy_request_headers()
+
+    conn, reused = _http_pool.acquire(host, port, effective_timeout)
+    while True:
+        keep_conn = False
+        try:
+            conn.request("POST", path, payload, headers)
+            response = conn.getresponse()
+            raw_bytes = response.read()
+            raw_data = raw_bytes.decode()
+            if response.status >= 400:
+                raise RuntimeError(
+                    f"HTTP {response.status} {response.reason}: {raw_data}"
+                )
+            keep_conn = not getattr(response, "will_close", False)
+            if response.status == 202 and not raw_data.strip():
+                return None
+            return json.loads(raw_data)
+        except _STALE_SOCKET_ERRORS:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if reused:
+                conn = http.client.HTTPConnection(host, port, timeout=effective_timeout)
+                reused = False
+                continue
+            raise
+        finally:
+            if keep_conn:
+                _http_pool.release(host, port, effective_timeout, conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 def _proxy_output_download(path: str) -> tuple[int, str, list[tuple[str, str]], bytes]:
     """Proxy a raw output download from the configured IDA instance."""
-    conn = http.client.HTTPConnection(IDA_HOST, IDA_PORT, timeout=30)
+    host = IDA_HOST
+    port = IDA_PORT
+    effective_timeout = _get_proxy_timeout_seconds()
+    conn, reused = _http_pool.acquire(host, port, effective_timeout)
+    while True:
+        keep_conn = False
+        try:
+            conn.request("GET", path, headers={"Connection": "keep-alive"})
+            response = conn.getresponse()
+            body = response.read()
+            keep_conn = response.status < 400 and not getattr(response, "will_close", False)
+            return response.status, response.reason, response.getheaders(), body
+        except _STALE_SOCKET_ERRORS:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if reused:
+                conn = http.client.HTTPConnection(host, port, timeout=effective_timeout)
+                reused = False
+                continue
+            raise
+        finally:
+            if keep_conn:
+                _http_pool.release(host, port, effective_timeout, conn)
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def _forward_cancellation_to_ida(request: dict | str | bytes | bytearray) -> None:
+    """Best-effort fire-and-forget forwarding of notifications/cancelled to IDA."""
     try:
-        conn.request("GET", path)
-        response = conn.getresponse()
-        return response.status, response.reason, response.getheaders(), response.read()
-    finally:
-        conn.close()
+        _proxy_to_ida(request, timeout=2.0)
+    except Exception:
+        pass
 
 
 def dispatch_proxy(request: dict | str | bytes | bytearray) -> JsonRpcResponse | None:
     """Dispatch JSON-RPC requests by proxying everything (except initialize/notifications) to IDA."""
     if not isinstance(request, dict):
-        request_obj: JsonRpcRequest = json.loads(request)
+        try:
+            request_obj = json.loads(request)
+        except Exception:
+            return dispatch_original(request)
     else:
-        request_obj: JsonRpcRequest = request  # type: ignore
+        request_obj = request
 
-    if request_obj["method"] == "initialize":
-        return dispatch_original(request)
-    if request_obj["method"].startswith("notifications/"):
+    if (
+        not isinstance(request_obj, dict)
+        or request_obj.get("jsonrpc") != "2.0"
+        or not isinstance(request_obj.get("method"), str)
+    ):
         return dispatch_original(request)
 
+    method: str = request_obj["method"]
+    if method == "initialize":
+        return dispatch_original(request)
+    if method == "notifications/cancelled":
+        dispatch_original(request_obj)
+        _forward_cancellation_to_ida(request_obj)
+        return None
+    if method.startswith("notifications/"):
+        return dispatch_original(request)
+
+    is_notification = "id" not in request_obj
     try:
-        return _proxy_to_ida(request)
+        return _proxy_to_ida(request_obj)
     except Exception as e:
         full_info = traceback.format_exc()
-        request_id = request_obj.get("id")
-        if request_id is None:
+        if is_notification:
             return None  # Notification, no response needed
 
+        request_id = request_obj.get("id")
         shortcut = "Ctrl+Option+M" if sys.platform == "darwin" else "Ctrl+Alt+M"
         return JsonRpcResponse(
             {

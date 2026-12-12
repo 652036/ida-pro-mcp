@@ -1037,8 +1037,8 @@ def entity_query(
 @tool
 @idasync
 def imports(
-    offset: Annotated[int, "Starting pagination index (default: 0)"],
-    count: Annotated[int, "Maximum rows (0 returns all imports)"],
+    offset: Annotated[int, "Starting pagination index (default: 0)"] = 0,
+    count: Annotated[int, "Maximum rows (0 returns all imports)"] = 100,
 ) -> Page[Import]:
     """List imports with module names using offset/count pagination."""
     return paginate(_collect_imports(), offset, count)
@@ -1087,13 +1087,15 @@ def idb_save(
     here: an in-place save uses IDA's native save (Ctrl+W), and an explicit
     different destination gets a compressed copy while the working files stay.
     """
+    from .rpc import ToolErrorResult
+
     try:
         save_path = path.strip() if path else ""
         current = ida_loader.get_path(ida_loader.PATH_TYPE_IDB)
         if not save_path:
             save_path = current
         if not save_path:
-            return {"ok": False, "path": None, "error": "Could not resolve IDB path"}
+            return ToolErrorResult({"ok": False, "path": None, "error": "Could not resolve IDB path"})
 
         if save_path != current:
             ok = bool(ida_loader.save_database(save_path, ida_loader.DBFL_COMP))
@@ -1103,9 +1105,10 @@ def idb_save(
         result: dict = {"ok": ok, "path": save_path}
         if not ok:
             result["error"] = "save_database returned false"
+            return ToolErrorResult(result)
         return result
     except Exception as e:
-        return {"ok": False, "path": path or None, "error": str(e)}
+        return ToolErrorResult({"ok": False, "path": path or None, "error": str(e)})
 
 
 @tool

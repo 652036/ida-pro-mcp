@@ -64,7 +64,10 @@ def stack_frame(
 @tool
 @idasync
 def declare_stack(
-    items: list[StackVarDecl] | StackVarDecl,
+    items: Annotated[
+        list[StackVarDecl] | StackVarDecl,
+        "Stack variable declarations ({addr, offset, name, ty}) or list of declarations",
+    ],
 ) -> list[StackMutationResult]:
     """Create stack variables from typed stack declarations."""
     items = normalize_dict_list(items)
@@ -109,7 +112,10 @@ def declare_stack(
 @tool
 @idasync
 def delete_stack(
-    items: list[StackVarDelete] | StackVarDelete,
+    items: Annotated[
+        list[StackVarDelete] | StackVarDelete,
+        "Stack variable deletion requests ({addr, name}) or list of requests",
+    ],
 ) -> list[StackMutationResult]:
     """Delete stack variables by name or offset."""
 
