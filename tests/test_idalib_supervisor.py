@@ -1,11 +1,14 @@
 """idalib supervisor tests that do not require IDA/idalib."""
 
+import http.client
 import json
 import os
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier, Event, Thread
 
 import pytest
 
@@ -1586,3 +1589,435 @@ def test_discover_instances_probes_in_parallel_and_keeps_updated_registration(tm
     assert [instance["port"] for instance in found] == [9102, 9104, 9101]
     assert not registrations[9103].exists()
     assert json.loads(registrations[9105].read_text(encoding="utf-8"))["binary"] == "new"
+
+
+def test_handle_tools_call_loopback_direct_forwarding_avoids_probes(monkeypatch, tmp_path):
+    """200 forwarded calls over loopback send 1 RPC/call with 0 pre-flight probes."""
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    received_methods: list[str] = []
+    tcp_accepts = 0
+
+    class _CountingServer(ThreadingHTTPServer):
+        def get_request(self):
+            nonlocal tcp_accepts
+            tcp_accepts += 1
+            return super().get_request()
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received_methods.append(body.get("method", ""))
+            resp = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body.get("id"),
+                    "result": {
+                        "content": [{"type": "text", "text": '{"ok":true}'}],
+                        "isError": False,
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    server = _CountingServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    sup = supmod.IdalibSupervisor(supmod.McpServer("test"))
+    session = supmod.WorkerSession(
+        session_id="sample",
+        input_path=str(sample.resolve()),
+        filename="sample.bin",
+        host="127.0.0.1",
+        port=port,
+        process=_FakeProcess(),
+    )
+    with sup._lock:
+        sup._register_session_locked(session, str(sample.resolve()))
+
+    probe_calls = 0
+
+    def fail_probe(*_args, **_kwargs):
+        nonlocal probe_calls
+        probe_calls += 1
+        raise AssertionError("pre-flight health probe should not run on healthy forward")
+
+    sup._probe_session_health = fail_probe
+    old_supervisor = supmod.supervisor
+    supmod.supervisor = sup
+    try:
+        for i in range(200):
+            res = supmod._handle_tools_call(
+                {
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "decompile",
+                        "arguments": {"addr": "0x1000", "database": "sample"},
+                    },
+                }
+            )
+            assert res is not None
+            assert res["result"]["isError"] is False
+    finally:
+        supmod.supervisor = old_supervisor
+        sup.shutdown()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    assert probe_calls == 0
+    assert len(received_methods) == 200
+    assert all(m == "tools/call" for m in received_methods)
+    assert tcp_accepts <= 200
+
+
+def test_handle_tools_call_busy_worker_forwards_without_ping_stall(monkeypatch, tmp_path):
+    """A busy worker enters _worker_rpc immediately without a 2.0s pre-flight ping stall."""
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    sup = _FakeSupervisor()
+    session = sup.open_session(str(sample), session_id="sample")
+    session.unresponsive_since = time.monotonic() - 10.0
+    before_accessed = session.last_accessed
+
+    def fail_resolve(*_args, **_kwargs):
+        raise AssertionError("resolve_session should not be called before forwarding")
+
+    def slow_rpc(_session, payload, *, timeout=None):
+        time.sleep(0.1)
+        return {"jsonrpc": "2.0", "id": payload.get("id"), "result": {"content": [], "isError": False}}
+
+    sup.resolve_session = fail_resolve
+    sup._worker_rpc = slow_rpc
+    monkeypatch.setattr(supmod, "WORKER_QUICK_RPC_TIMEOUT_SEC", 2.0)
+
+    old_supervisor = supmod.supervisor
+    supmod.supervisor = sup
+    try:
+        t0 = time.monotonic()
+        res = supmod._handle_tools_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "decompile", "arguments": {"database": "sample"}},
+            }
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        supmod.supervisor = old_supervisor
+
+    assert res is not None
+    assert res["result"]["isError"] is False
+    assert elapsed < 1.0
+    assert session.unresponsive_since is None
+    assert session.last_accessed >= before_accessed
+
+
+def test_handle_tools_call_exited_owned_worker_evicts_locally_without_rpc(tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    sup = supmod.IdalibSupervisor(supmod.McpServer("test"))
+    dead_proc = _DeadProcess()
+    session = supmod.WorkerSession(
+        session_id="sample",
+        input_path=str(sample.resolve()),
+        filename="sample.bin",
+        host="127.0.0.1",
+        port=12345,
+        process=dead_proc,
+        backend="worker",
+        owned=True,
+    )
+    with sup._lock:
+        sup._register_session_locked(session, str(sample.resolve()))
+
+    rpc_calls = 0
+
+    def fail_rpc(*_args, **_kwargs):
+        nonlocal rpc_calls
+        rpc_calls += 1
+        raise AssertionError("_worker_rpc must not be called for an exited owned worker")
+
+    sup._worker_rpc = fail_rpc
+    old_supervisor = supmod.supervisor
+    supmod.supervisor = sup
+    try:
+        res = supmod._handle_tools_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "decompile", "arguments": {"database": "sample"}},
+            }
+        )
+    finally:
+        supmod.supervisor = old_supervisor
+
+    assert rpc_calls == 0
+    assert res is not None
+    assert res["result"]["isError"] is True
+    assert "Worker for session 'sample' is not reachable" in res["result"]["content"][0]["text"]
+    assert "sample" not in sup.sessions
+
+
+def test_handle_tools_call_transport_error_evicts_dead_adopted_worker(monkeypatch, tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    sup = supmod.IdalibSupervisor(supmod.McpServer("test"))
+    adopted = supmod.WorkerSession(
+        session_id="adopted",
+        input_path=str(sample.resolve()),
+        filename="sample.bin",
+        host="127.0.0.1",
+        port=12345,
+        process=None,
+        backend="worker",
+        owned=False,
+        last_healthy_at=time.monotonic(),
+    )
+    with sup._lock:
+        sup._register_session_locked(adopted, str(sample.resolve()))
+
+    def refused_rpc(*_args, **_kwargs):
+        raise ConnectionRefusedError("connection refused")
+
+    monkeypatch.setattr(
+        supmod.socket,
+        "create_connection",
+        lambda *_a, **_k: (_ for _ in ()).throw(ConnectionRefusedError("connection refused")),
+    )
+    sup._worker_rpc = refused_rpc
+
+    old_supervisor = supmod.supervisor
+    supmod.supervisor = sup
+    try:
+        res = supmod._handle_tools_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "decompile", "arguments": {"database": "adopted"}},
+            }
+        )
+    finally:
+        supmod.supervisor = old_supervisor
+
+    assert res is not None
+    assert res["result"]["isError"] is True
+    assert "Worker for session 'adopted' is not reachable" in res["result"]["content"][0]["text"]
+    assert "adopted" not in sup.sessions
+
+
+def test_handle_tools_call_transport_error_reopens_closed_gui_and_retries_once(tmp_path):
+    sample = tmp_path / "sample.bin"
+    idb = tmp_path / "sample.bin.i64"
+    sample.write_bytes(b"x")
+    idb.write_bytes(b"idb")
+    restore = _patch_discovery(
+        instances=[
+            {
+                "host": "127.0.0.1",
+                "port": 31337,
+                "pid": 999,
+                "binary": "sample.bin",
+                "idb_path": str(idb),
+                "started_at": "now",
+            }
+        ],
+        probe=True,
+    )
+    try:
+        sup = _FakeSupervisor()
+        gui_session = sup.open_session(str(sample), session_id="gui", mode="prefer_gui")
+        assert gui_session.backend == "gui"
+        gui_session.last_healthy_at = time.monotonic()
+
+        # Simulate GUI closing: discovery probe now returns False.
+        supmod._discovery.probe_instance = lambda *_a, **_k: False
+
+        rpc_targets: list[supmod.WorkerSession] = []
+        orig_rpc = sup._worker_rpc
+
+        def flaky_rpc(worker, payload, *, timeout=None):
+            rpc_targets.append(worker)
+            if worker is gui_session:
+                raise ConnectionRefusedError("GUI closed")
+            return orig_rpc(worker, payload, timeout=timeout)
+
+        sup._worker_rpc = flaky_rpc
+        old_supervisor = supmod.supervisor
+        supmod.supervisor = sup
+        try:
+            res = supmod._handle_tools_call(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "decompile",
+                        "arguments": {"addr": "0x1000", "database": "gui"},
+                    },
+                }
+            )
+        finally:
+            supmod.supervisor = old_supervisor
+
+        assert res is not None
+        assert not res["result"].get("isError")
+        assert len(rpc_targets) == 2
+        assert rpc_targets[0] is gui_session
+        assert rpc_targets[1] is not gui_session
+        assert rpc_targets[1].backend == "worker"
+        assert sup.sessions["gui"] is rpc_targets[1]
+    finally:
+        restore()
+
+
+def test_handle_tools_call_transport_error_does_not_retry_same_session(tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    sup = _FakeSupervisor()
+    session = sup.open_session(str(sample), session_id="sample")
+
+    rpc_calls = 0
+
+    def reset_rpc(*_args, **_kwargs):
+        nonlocal rpc_calls
+        rpc_calls += 1
+        raise http.client.RemoteDisconnected("peer closed connection")
+
+    sup._worker_rpc = reset_rpc
+    sup.resolve_session = lambda _db: session
+
+    old_supervisor = supmod.supervisor
+    supmod.supervisor = sup
+    try:
+        res = supmod._handle_tools_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "decompile", "arguments": {"database": "sample"}},
+            }
+        )
+    finally:
+        supmod.supervisor = old_supervisor
+
+    assert rpc_calls == 1
+    assert res is not None
+    assert res["result"]["isError"] is True
+    assert "peer closed connection" in res["result"]["content"][0]["text"]
+
+
+def test_handle_tools_call_timeout_records_busy_and_reaps_when_wedged(monkeypatch, tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    process = _FakeProcess()
+    sup, worker = _silent_worker_supervisor(monkeypatch, process=process)
+    worker.session_id = "sample"
+    worker.input_path = str(sample.resolve())
+    with sup._lock:
+        sup._register_session_locked(worker, worker.input_path)
+
+    monkeypatch.setattr(supmod, "WORKER_WEDGED_GRACE_SEC", 60.0)
+    worker.last_healthy_at = time.monotonic()
+
+    old_supervisor = supmod.supervisor
+    supmod.supervisor = sup
+    try:
+        # First timeout: within grace window -> records unresponsive_since and keeps open.
+        sup._worker_rpc = lambda *_a, **_k: (_ for _ in ()).throw(supmod.socket.timeout("timed out"))
+        res1 = supmod._handle_tools_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "decompile", "arguments": {"database": "sample"}},
+            }
+        )
+        assert res1 is not None
+        assert res1["result"]["isError"] is True
+        assert "still busy" in res1["result"]["content"][0]["text"]
+        assert "sample" in sup.sessions
+        assert worker.unresponsive_since is not None
+
+        # Second timeout past grace window -> delegates to resolve_session and reaps worker.
+        worker.unresponsive_since = time.monotonic() - 120.0
+        res2 = supmod._handle_tools_call(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "decompile", "arguments": {"database": "sample"}},
+            }
+        )
+        assert res2 is not None
+        assert res2["result"]["isError"] is True
+        assert "Worker for session 'sample' is not reachable" in res2["result"]["content"][0]["text"]
+        assert "sample" not in sup.sessions
+        assert process.returncode == 0
+    finally:
+        supmod.supervisor = old_supervisor
+
+
+def test_list_sessions_zero_redundant_probes_for_unadopted_instances(monkeypatch):
+    sup = _FakeSupervisor()
+    discover_calls = 0
+    probe_calls = 0
+
+    def fake_discover():
+        nonlocal discover_calls
+        discover_calls += 1
+        return [
+            {
+                "host": "127.0.0.1",
+                "port": 31337,
+                "pid": 1001,
+                "binary": "gui.bin",
+                "idb_path": "/tmp/gui.bin.i64",
+                "started_at": "2026-01-01T00:00:00Z",
+                "backend": "gui",
+            },
+            {
+                "host": "127.0.0.1",
+                "port": 31338,
+                "pid": 1002,
+                "binary": "worker.bin",
+                "idb_path": "/tmp/worker.bin.i64",
+                "started_at": "2026-01-01T00:00:01Z",
+                "backend": "worker",
+            },
+        ]
+
+    def fail_probe(*_args, **_kwargs):
+        nonlocal probe_calls
+        probe_calls += 1
+        raise AssertionError("list_sessions must not re-probe unadopted instances")
+
+    monkeypatch.setattr(supmod._discovery, "discover_instances", fake_discover)
+    monkeypatch.setattr(supmod._discovery, "probe_instance", fail_probe)
+
+    entries = sup.list_sessions()
+
+    assert discover_calls == 1
+    assert probe_calls == 0
+    assert len(entries) == 2
+    assert all(entry["is_active"] is True for entry in entries)
+    assert [entry["backend"] for entry in entries] == ["gui", "worker"]
+
