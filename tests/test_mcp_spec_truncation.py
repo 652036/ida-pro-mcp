@@ -5,8 +5,10 @@ outputSchema, and truncation metadata must live under `_meta`, not
 merged into structuredContent.
 """
 
+import http.client
 import importlib
 import json
+import logging
 import os
 import sys
 import pathlib
@@ -65,6 +67,46 @@ class TruncationInvariantTests(unittest.TestCase):
         tool = next(t for t in tools if t["name"] == "big_list")
         result = call_rpc(srv, "tools/call", name="big_list", arguments={})
         return tool, result
+
+    def test_small_http_tool_reply_serializes_at_most_twice_in_both_payload_modes(self):
+        srv = _fresh_truncated_server()
+
+        @srv.tool
+        def small_tool() -> _ListResult:
+            return {"items": [{"name": "sample", "value": 1}], "count": 1}
+
+        request = json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "small_tool"},
+        }).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        logger = logging.getLogger(srv.__class__.__module__.rsplit(".", 1)[0] + ".jsonrpc")
+        old_level = logger.level
+        logger.setLevel(logging.INFO)
+        try:
+            with McpHttpTestServer(srv) as harness:
+                for legacy in ("0", "1"):
+                    with (
+                        self.subTest(legacy_dual_payload=legacy),
+                        mock.patch.dict(os.environ, {"IDA_MCP_LEGACY_DUAL_PAYLOAD": legacy}),
+                        mock.patch.object(json, "dumps", wraps=json.dumps) as dumps,
+                    ):
+                        conn = http.client.HTTPConnection(harness.host, harness.port, timeout=5)
+                        try:
+                            conn.request("POST", "/mcp", body=request, headers=headers)
+                            response = conn.getresponse()
+                            self.assertEqual(response.status, 200)
+                            result = json.loads(response.read())["result"]
+                        finally:
+                            conn.close()
+                        expected = {"items": [{"name": "sample", "value": 1}], "count": 1}
+                        self.assertEqual(result["structuredContent"], expected)
+                        self.assertLessEqual(dumps.call_count, 2)
+                        if legacy == "1":
+                            self.assertEqual(json.loads(result["content"][0]["text"]), expected)
+                        else:
+                            self.assertIn("returned in structuredContent", result["content"][0]["text"])
+        finally:
+            logger.setLevel(old_level)
 
     def test_truncation_actually_triggers_on_large_output(self):
         srv = _fresh_truncated_server()

@@ -2161,8 +2161,14 @@ class SerializationAndCachingPerfTests(unittest.TestCase):
                         "id": 2,
                     })
                 self.assertEqual(resp_dbg["result"], {"echo": "b" * 300})
-                self.assertTrue(any("[MCP] >> echo_method(" in msg and msg.endswith("...)") for msg in cm.output))
-                self.assertTrue(any("[MCP] << echo_method (" in msg and msg.endswith("...") for msg in cm.output))
+                logged_request = jsonrpc.json.dumps({"x": "b" * 300}, default=str)[:200] + "..."
+                logged_result = jsonrpc.json.dumps({"echo": "b" * 300}, default=str)[:200] + "..."
+                self.assertEqual(len(cm.records), 2)
+                self.assertEqual(cm.records[0].getMessage(), f"[MCP] >> echo_method({logged_request})")
+                self.assertRegex(
+                    cm.records[1].getMessage(),
+                    rf"^\[MCP\] << echo_method \(\d+\.\dms\) {re.escape(logged_result)}$",
+                )
             finally:
                 jsonrpc.logger.setLevel(orig_level)
 
@@ -2242,26 +2248,26 @@ class SerializationAndCachingPerfTests(unittest.TestCase):
             mcp_mod = importlib.import_module("ida_pro_mcp.ida_mcp.zeromcp.mcp")
             srv = mcp_mod.McpServer("regex-cache-test")
 
-            @srv.resource("ida://funcs/{addr}")
-            def read_func(addr: str) -> dict:
-                return {"addr": addr}
+            @srv.resource("ida://funcs/{addr}/xref/{kind}")
+            def read_func(addr: str, kind: str) -> dict:
+                return {"addr": addr, "kind": kind}
 
             with mock.patch.object(mcp_mod.re, "compile", wraps=re.compile) as spy:
-                res1 = srv._mcp_resources_read("ida://funcs/0x401000")
-                res2 = srv._mcp_resources_read("ida://funcs/0x402000")
+                res1 = srv._mcp_resources_read("ida://funcs/0x401000/xref/code")
+                res2 = srv._mcp_resources_read("ida://funcs/0x402000/xref/data")
             self.assertEqual(spy.call_count, 1)
-            self.assertEqual(json.loads(res1["contents"][0]["text"]), {"addr": "0x401000"})
-            self.assertEqual(json.loads(res2["contents"][0]["text"]), {"addr": "0x402000"})
+            self.assertEqual(json.loads(res1["contents"][0]["text"]), {"addr": "0x401000", "kind": "code"})
+            self.assertEqual(json.loads(res2["contents"][0]["text"]), {"addr": "0x402000", "kind": "data"})
 
             # Re-registering the URI invalidates the cached compiled regex
-            @srv.resource("ida://funcs/{addr}")
-            def read_func(addr: str) -> dict:  # noqa: F811
-                return {"addr_v2": addr}
+            @srv.resource("ida://funcs/{addr}/xref/{kind}")
+            def read_func(addr: str, kind: str) -> dict:  # noqa: F811
+                return {"addr_v2": addr, "kind": kind}
 
-            self.assertNotIn("ida://funcs/{addr}", srv._resource_regex_cache)
-            res3 = srv._mcp_resources_read("ida://funcs/0x403000")
-            self.assertEqual(json.loads(res3["contents"][0]["text"]), {"addr_v2": "0x403000"})
-            self.assertIn("ida://funcs/{addr}", srv._resource_regex_cache)
+            self.assertNotIn("ida://funcs/{addr}/xref/{kind}", srv._resource_regex_cache)
+            res3 = srv._mcp_resources_read("ida://funcs/0x403000/xref/data")
+            self.assertEqual(json.loads(res3["contents"][0]["text"]), {"addr_v2": "0x403000", "kind": "data"})
+            self.assertIn("ida://funcs/{addr}/xref/{kind}", srv._resource_regex_cache)
 
     def test_mcp_tool_schema_cache_and_dynamic_mutations(self):
         from unittest import mock
@@ -2297,6 +2303,14 @@ class SerializationAndCachingPerfTests(unittest.TestCase):
                 self.assertEqual([t["name"] for t in with_ext["tools"]], ["alpha", "dbg_step"])
             finally:
                 srv._enabled_extensions.data = set()
+
+            def alpha_v2(x: str) -> dict:
+                """Replacement tool with a different parameter type."""
+                return {"x": x}
+
+            srv.tools.methods["alpha"] = alpha_v2
+            schema = srv._mcp_tools_list()["tools"][0]["inputSchema"]
+            self.assertEqual(schema["properties"]["x"]["type"], "string")
 
             # Direct dict mutation on tools.methods immediately reflects in tools/list
             srv.tools.methods.pop("alpha")
