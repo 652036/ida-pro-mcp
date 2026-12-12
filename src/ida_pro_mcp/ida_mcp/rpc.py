@@ -12,7 +12,7 @@ from .zeromcp import (
     format_tool_content_summary,
     get_current_request_external_base_url,
 )
-from .zeromcp.mcp import _legacy_dual_payload_enabled
+from .zeromcp.mcp import _LegacyDualPayload, _legacy_dual_payload_enabled
 
 MCP_UNSAFE: set[str] = set()
 MCP_EXTENSIONS: dict[str, set[str]] = {}  # group -> set of function names
@@ -215,20 +215,11 @@ def _limit_output_response(response: dict) -> dict:
     if structured is None:
         return response
 
-    legacy_dual_payload = _legacy_dual_payload_enabled()
-    serialized: str | None = None
-    if legacy_dual_payload:
-        content_blocks = response.get("content")
-        if (
-            isinstance(content_blocks, list)
-            and content_blocks
-            and isinstance(content_blocks[0], dict)
-            and content_blocks[0].get("type") == "text"
-            and isinstance(content_blocks[0].get("text"), str)
-        ):
-            serialized = content_blocks[0]["text"]
-    if serialized is None:
-        serialized = json.dumps(structured)
+    serialized = (
+        response.serialized_structured
+        if isinstance(response, _LegacyDualPayload)
+        else json.dumps(structured)
+    )
     if len(serialized) <= OUTPUT_LIMIT_MAX_CHARS:
         return response
 
@@ -246,7 +237,7 @@ def _limit_output_response(response: dict) -> dict:
 
     summary_text = (
         preview_serialized
-        if legacy_dual_payload
+        if _legacy_dual_payload_enabled()
         else format_tool_content_summary(preview, truncated=True)
     )
     content = [{

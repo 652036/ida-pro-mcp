@@ -1678,7 +1678,8 @@ def test_handle_tools_call_detects_exited_owned_worker_locally(tmp_path):
     assert "sample" not in sup.sessions
 
 
-def test_handle_tools_call_transport_error_reopens_gui_and_retries_once(tmp_path):
+@pytest.mark.parametrize("known_unsent", [True, False])
+def test_handle_tools_call_reopens_gui_and_retries_only_when_known_unsent(tmp_path, known_unsent):
     sample = tmp_path / "sample.bin"
     sample.write_bytes(b"x")
     sup = _FakeSupervisor()
@@ -1705,15 +1706,22 @@ def test_handle_tools_call_transport_error_reopens_gui_and_retries_once(tmp_path
         sup._register_session_locked(gui_session, str(sample.resolve()))
 
     rpc_targets = []
+    recovered = []
 
     def fake_rpc(target, payload, timeout=None):
         rpc_targets.append(target)
         if target is gui_session:
-            raise ConnectionRefusedError("GUI closed")
+            if known_unsent:
+                raise supmod._WorkerConnectError("GUI unavailable before send")
+            raise supmod.http.client.RemoteDisconnected("GUI disconnected awaiting response")
         return {"jsonrpc": "2.0", "id": payload.get("id"), "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}
 
     sup._worker_rpc = fake_rpc
-    sup.resolve_session = lambda _db: replacement_session
+    def recover(database):
+        recovered.append(database)
+        return replacement_session
+
+    sup.resolve_session = recover
 
     old_supervisor = supmod.supervisor
     supmod.supervisor = sup
@@ -1729,9 +1737,10 @@ def test_handle_tools_call_transport_error_reopens_gui_and_retries_once(tmp_path
     finally:
         supmod.supervisor = old_supervisor
 
-    assert rpc_targets == [gui_session, replacement_session]
-    assert result["result"]["isError"] is False
-    assert replacement_session.last_healthy_at is not None
+    assert recovered == ["gui1"]
+    assert rpc_targets == ([gui_session, replacement_session] if known_unsent else [gui_session])
+    assert result["result"]["isError"] is not known_unsent
+    assert (replacement_session.last_healthy_at is not None) is known_unsent
 
 
 def test_handle_tools_call_does_not_retry_when_resolve_returns_same_session(tmp_path):
@@ -1859,3 +1868,71 @@ def test_supervisor_uses_shallow_copies_without_deepcopy(monkeypatch, tmp_path):
     assert req["params"]["arguments"]["database"] == "sample"
     assert req["params"]["arguments"]["nested"] == {"items": [1, 2, 3]}
 
+
+
+def test_worker_rpc_never_resends_tool_after_pooled_response_is_lost(monkeypatch):
+    calls = []
+
+    class LostResponse:
+        def request(self, method, path, body, headers):
+            calls.append(json.loads(body))
+
+        def getresponse(self):
+            raise supmod.http.client.RemoteDisconnected("no response")
+
+        def close(self):
+            pass
+
+    supervisor = _FakeSupervisor()
+    worker = supervisor._spawn_worker()
+    monkeypatch.setattr(supervisor, "_acquire_worker_conn", lambda *_: (LostResponse(), True))
+    monkeypatch.setattr(
+        supmod.http.client, "HTTPConnection", lambda *_args, **_kwargs: pytest.fail("unexpected retry")
+    )
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+    with pytest.raises(supmod.http.client.RemoteDisconnected):
+        supmod.IdalibSupervisor._worker_rpc(supervisor, worker, call)
+    assert calls == [call]
+
+
+def test_cached_worker_metadata_has_detached_nested_results(monkeypatch):
+    supervisor = _FakeSupervisor()
+    original_rpc = supervisor._worker_rpc
+    methods = []
+
+    def query(worker, payload, *, timeout=None):
+        method = payload["method"]
+        methods.append(method)
+        if method == "resources/list":
+            return {"result": {"resources": [{"uri": "test://resource", "annotations": {"priority": 0.5}}]}}
+        return original_rpc(worker, payload, timeout=timeout)
+
+    monkeypatch.setattr(supervisor, "_worker_rpc", query)
+    tools = supervisor.worker_tools()
+    tools[0]["inputSchema"]["properties"]["addr"]["type"] = "number"
+    tools[0]["inputSchema"]["properties"]["database"]["description"] = "changed"
+    resources = supervisor.worker_resources("resources/list")
+    resources[0]["annotations"]["priority"] = 0.0
+    assert supervisor.worker_tools()[0]["inputSchema"]["properties"]["addr"]["type"] == "string"
+    assert supervisor.worker_tools()[0]["inputSchema"]["properties"]["database"] == supmod._DATABASE_ARG_SCHEMA
+    assert supervisor.worker_resources("resources/list")[0]["annotations"]["priority"] == 0.5
+    assert methods.count("tools/list") == methods.count("resources/list") == 1
+
+
+def test_worker_rpc_connection_failure_happens_before_request_write(monkeypatch):
+    class FailedConnect:
+        def connect(self):
+            raise ConnectionRefusedError("connection refused")
+
+        def request(self, *_args):
+            pytest.fail("request written without a connection")
+
+        def close(self):
+            pass
+
+    supervisor = _FakeSupervisor()
+    worker = supervisor._spawn_worker()
+    monkeypatch.setattr(supervisor, "_acquire_worker_conn", lambda *_: (FailedConnect(), False))
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+    with pytest.raises(supmod._WorkerConnectError, match="connection refused"):
+        supmod.IdalibSupervisor._worker_rpc(supervisor, worker, call)

@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import threading
@@ -584,21 +585,75 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                     self.tags: list[tuple[str, dict[str, str | None]]] = []
                     self.text_by_id: dict[str, list[str]] = {}
                     self.legend_texts: list[str] = []
+                    self.legends: list[str] = []
                     self.labels_by_for: dict[str, list[str]] = {}
+                    self.aria_hidden_texts: list[str] = []
+                    self.visible_texts: list[str] = []
+                    self.unsafe_badge_texts: list[str] = []
+                    self.fieldset_tags: list[list[tuple[str, dict[str, str | None]]]] = []
+                    self.tool_label_info: list[dict[str, object]] = []
                     self._stack: list[tuple[str, dict[str, str | None]]] = []
+                    self._current_legend: list[str] | None = None
+                    self._current_fieldset_idx: int | None = None
+                    self._current_tool_label: dict[str, object] | None = None
 
                 def handle_starttag(self, tag, attrs):
                     attr_map = dict(attrs)
                     self.tags.append((tag, attr_map))
                     self._stack.append((tag, attr_map))
+                    if tag == "fieldset":
+                        self.fieldset_tags.append([])
+                        self._current_fieldset_idx = len(self.fieldset_tags) - 1
+                    elif self._current_fieldset_idx is not None:
+                        self.fieldset_tags[self._current_fieldset_idx].append(
+                            (tag, attr_map)
+                        )
+                    if tag == "legend":
+                        self._current_legend = []
+                    if tag == "label" and attr_map.get("class") == "tool-option":
+                        self._current_tool_label = {
+                            "tool_name": None,
+                            "has_unsafe_badge": False,
+                            "visible_text": [],
+                        }
+                        self.tool_label_info.append(self._current_tool_label)
+                    elif self._current_tool_label is not None:
+                        if tag == "input" and "data-tool" in attr_map:
+                            self._current_tool_label["tool_name"] = attr_map.get("name")
+                        if tag == "span" and attr_map.get("class") == "unsafe-badge":
+                            self._current_tool_label["has_unsafe_badge"] = True
 
                 def handle_endtag(self, tag):
+                    if tag == "legend" and self._current_legend is not None:
+                        self.legends.append("".join(self._current_legend).strip())
+                        self._current_legend = None
+                    if tag == "fieldset":
+                        self._current_fieldset_idx = None
+                    if tag == "label" and self._current_tool_label is not None:
+                        self._current_tool_label = None
                     for idx in range(len(self._stack) - 1, -1, -1):
                         if self._stack[idx][0] == tag:
                             del self._stack[idx:]
                             break
 
                 def handle_data(self, data):
+                    in_aria_hidden = any(
+                        attr_map.get("aria-hidden") == "true"
+                        for _, attr_map in self._stack
+                    )
+                    if in_aria_hidden:
+                        self.aria_hidden_texts.append(data)
+                    else:
+                        self.visible_texts.append(data)
+                        if self._current_tool_label is not None:
+                            self._current_tool_label["visible_text"].append(data)
+                    if any(
+                        t == "span" and attr_map.get("class") == "unsafe-badge"
+                        for t, attr_map in self._stack
+                    ) and not in_aria_hidden:
+                        self.unsafe_badge_texts.append(data)
+                    if self._current_legend is not None:
+                        self._current_legend.append(data)
                     for tag, attr_map in self._stack:
                         if tag == "legend":
                             self.legend_texts.append(data)
@@ -616,31 +671,49 @@ class RpcAndHttpCacheTests(unittest.TestCase):
             self.assertEqual(html_tags[0].get("lang"), "en")
             self.assertTrue(any(tag == "main" for tag, _ in parser.tags))
 
-            # SC 1.3.1 & SC 2.1.1: <fieldset>/<legend> for both API Access and Enabled Tools,
+            # SC 1.3.1 & SC 2.1.1: <fieldset>/<legend> for API Access and Enabled Tools,
             # and inline aria-describedby descriptions (no hover tooltips)
-            fieldset_count = sum(1 for tag, _ in parser.tags if tag == "fieldset")
-            self.assertGreaterEqual(fieldset_count, 2)
-            legends_joined = "".join(parser.legend_texts)
-            self.assertIn("API Access", legends_joined)
-            self.assertIn("Enabled Tools", legends_joined)
-            self.assertNotIn("<h2>Enabled Tools</h2>", html_body)
+            self.assertEqual(parser.legends, ["API Access", "Enabled Tools"])
+            self.assertEqual(len(parser.fieldset_tags), 2)
+            enabled_tools_tags = parser.fieldset_tags[1]
+            # Export link, quick-select buttons, and tool checkboxes live inside Enabled Tools <fieldset>
+            self.assertTrue(
+                any(
+                    tag == "a" and attrs.get("href") == "/profile.txt"
+                    for tag, attrs in enabled_tools_tags
+                )
+            )
+            self.assertEqual(
+                {
+                    attrs.get("name")
+                    for tag, attrs in enabled_tools_tags
+                    if tag == "input"
+                    and attrs.get("type") == "checkbox"
+                    and "data-tool" in attrs
+                },
+                {"decompile", "py_eval"},
+            )
+            self.assertEqual(
+                sum(
+                    1
+                    for tag, attrs in enabled_tools_tags
+                    if tag == "button" and attrs.get("type") == "button"
+                ),
+                6,
+            )
+            # Save submit buttons stay outside </fieldset>
+            self.assertFalse(
+                any(
+                    tag == "input" and attrs.get("type") == "submit"
+                    for fs in parser.fieldset_tags
+                    for tag, attrs in fs
+                )
+            )
             self.assertFalse(
                 any(
                     tag == "span" and (attrs.get("class") == "tooltip" or "title" in attrs)
                     for tag, attrs in parser.tags
                 )
-            )
-            # SC 1.1.1: Decorative CORS emojis and unsafe warning emoji are hidden from AT,
-            # and unsafe tools have an explicit visible "Unsafe" badge
-            for icon in ("⛔", "🏠", "🔒"):
-                self.assertIn(f'<span aria-hidden="true">{icon}</span>', html_body)
-            self.assertIn(
-                '<span class="unsafe-badge"><span aria-hidden="true">⚠️</span> Unsafe</span>py_eval:',
-                html_body,
-            )
-            self.assertNotIn(
-                '<span class="unsafe-badge"><span aria-hidden="true">⚠️</span> Unsafe</span>decompile:',
-                html_body,
             )
             cors_radios = [
                 attrs
@@ -662,6 +735,19 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                 self.assertTrue("".join(parser.text_by_id.get(desc_id, [])).strip())
                 if radio.get("value") == "local":
                     self.assertIn("checked", radio)
+
+            # SC 1.1.1 & SC 1.3.1: Decorative emojis are aria-hidden; unsafe tools have explicit Unsafe badge
+            hidden_joined = "".join(parser.aria_hidden_texts)
+            visible_joined = "".join(parser.visible_texts)
+            for emoji in ("⛔", "🏠", "🔒", "⚠️"):
+                self.assertIn(emoji, hidden_joined)
+                self.assertNotIn(emoji, visible_joined)
+            self.assertEqual(len(parser.tool_label_info), 2)
+            by_tool = {entry["tool_name"]: entry for entry in parser.tool_label_info}
+            self.assertTrue(by_tool["py_eval"]["has_unsafe_badge"])
+            self.assertIn("Unsafe", "".join(by_tool["py_eval"]["visible_text"]))
+            self.assertFalse(by_tool["decompile"]["has_unsafe_badge"])
+            self.assertNotIn("Unsafe", "".join(by_tool["decompile"]["visible_text"]))
 
             # SC 4.1.2: Quick-select controls are native <button type="button">, never <a href="#">
             self.assertFalse(
@@ -700,18 +786,18 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                 "".join(parser.text_by_id.get(help_id, [])),
             )
 
-            # SC 1.4.3, SC 1.4.11 & SC 2.4.7: Contrast tokens, color-scheme, forced-colors border, and :focus-visible outlines
+            # SC 1.4.3, SC 1.4.11 & SC 2.4.7: Contrast tokens, color-scheme, forced-colors border, and :focus-visible
             for expected_css in (
                 "color-scheme: light dark;",
                 "--secondary-border: #6e7781;",
                 "--secondary-border: #8c959f;",
-                "border: 1px solid transparent;",
                 "--unsafe-text: #8a3c00;",
                 "--unsafe-bg: #fff4e5;",
                 "--unsafe-border: #b25e09;",
                 "--unsafe-text: #ffd199;",
                 "--unsafe-bg: #3d2600;",
                 "--unsafe-border: #d9822b;",
+                "border: 1px solid transparent;",
                 "#7cc4ff",
                 "#b8a4ff",
                 "#0052cc",
@@ -720,7 +806,28 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                 ":focus-visible",
             ):
                 self.assertIn(expected_css, html_body)
+            def luminance(color):
+                rgb = [int(color[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+                linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+                return sum(channel * weight for channel, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+            palettes = re.findall(r"(?:^|\n)\s*:root\s*\{([^}]+)\}", html_body)
+            self.assertEqual(len(palettes), 2)
+            for palette in palettes:
+                tokens = dict(re.findall(r"--([\w-]+): #([0-9a-f]{6});", palette))
+                for foreground, background, minimum in (
+                    ("unsafe-text", "unsafe-bg", 4.5),
+                    ("unsafe-border", "unsafe-bg", 3.0),
+                    ("secondary-border", "secondary-bg", 3.0),
+                ):
+                    dark, light = sorted((luminance(tokens[foreground]), luminance(tokens[background])))
+                    self.assertGreaterEqual((light + 0.05) / (dark + 0.05), minimum)
+
             self.assertRegex(html_body, r"textarea::placeholder\s*\{\s*color: var\(--muted\);")
+            self.assertRegex(
+                html_body,
+                r'input\[type="submit"\]\s*\{[^}]*border:\s*1px solid transparent;',
+            )
 
             # Form contract preserved for POST /config
             forms = [attrs for tag, attrs in parser.tags if tag == "form"]
@@ -2068,12 +2175,9 @@ class SerializationAndCachingPerfTests(unittest.TestCase):
 
             # Legacy dual-payload mode: under-limit response reuses content[0]["text"] (0 json.dumps)
             small_data = {"items": [1, 2, 3]}
-            under_limit_resp = {
-                "structuredContent": small_data,
-                "content": [{"type": "text", "text": json.dumps(small_data, separators=(",", ":"))}],
-                "isError": False,
-            }
+            mcp = importlib.import_module("ida_pro_mcp.ida_mcp.zeromcp.mcp")
             with mock.patch.dict(os.environ, {"IDA_MCP_LEGACY_DUAL_PAYLOAD": "1"}):
+                under_limit_resp = mcp.build_tool_call_envelope(small_data)
                 with mock.patch.object(rpc.json, "dumps", wraps=rpc.json.dumps) as spy:
                     out = rpc._limit_output_response(under_limit_resp)
                 self.assertIs(out, under_limit_resp)
@@ -2088,12 +2192,7 @@ class SerializationAndCachingPerfTests(unittest.TestCase):
 
                 # Over-limit response reuses serialized preview string instead of re-dumping preview
                 big_data = {"items": [{"k": "x" * 200} for _ in range(400)]}
-                big_text = json.dumps(big_data, separators=(",", ":"))
-                over_limit_resp = {
-                    "structuredContent": big_data,
-                    "content": [{"type": "text", "text": big_text}],
-                    "isError": False,
-                }
+                over_limit_resp = mcp.build_tool_call_envelope(big_data)
                 with mock.patch.object(rpc.json, "dumps", wraps=rpc.json.dumps) as spy:
                     limited = rpc._limit_output_response(over_limit_resp)
                 self.assertIn("_meta", limited)
@@ -2109,6 +2208,30 @@ class SerializationAndCachingPerfTests(unittest.TestCase):
                     json.loads(limited["content"][0]["text"]),
                     limited["structuredContent"],
                 )
+
+    def test_legacy_limit_sizes_structured_result_not_an_unrelated_text_block(self):
+        import json
+        from unittest import mock
+
+        with _mocked_ida_env(), mock.patch.dict(os.environ, {"IDA_MCP_LEGACY_DUAL_PAYLOAD": "1"}):
+            rpc = importlib.import_module("ida_pro_mcp.ida_mcp.rpc")
+            mcp = importlib.import_module("ida_pro_mcp.ida_mcp.zeromcp.mcp")
+            with mock.patch.object(rpc, "OUTPUT_LIMIT_MAX_CHARS", 24):
+                # Lists use a result wrapper in structuredContent. Its bytes count toward the bound.
+                envelope = mcp.build_tool_call_envelope(["a" * 16])
+                plain_wire = json.loads(json.dumps(envelope))
+                self.assertEqual(set(plain_wire), {"content", "structuredContent", "isError"})
+                limited = rpc._limit_output_response(envelope)
+                self.assertTrue(limited["_meta"]["ida_mcp"]["output_truncated"])
+                self.assertEqual(
+                    limited["_meta"]["ida_mcp"]["total_chars"],
+                    len(json.dumps(envelope["structuredContent"], separators=(",", ":"))),
+                )
+
+                # An external envelope can carry a text summary unrelated to the structured value.
+                summarized = dict(envelope, content=[{"type": "text", "text": "short summary"}])
+                limited = rpc._limit_output_response(summarized)
+                self.assertTrue(limited["_meta"]["ida_mcp"]["output_truncated"])
 
     def test_mcp_resource_regex_cache_and_invalidation(self):
         import json

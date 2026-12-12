@@ -554,6 +554,7 @@ legend {
 }
 
 .tool-option > span {
+  flex: 1;
   min-width: 0;
   overflow-wrap: break-word;
 }
@@ -703,7 +704,7 @@ input[type="submit"]:hover {
                 f'<input type="radio" id="{input_id}" name="cors_policy" '
                 f'value="{escaped_value}" aria-describedby="{desc_id}"{checked}>'
                 '<div class="cors-option-body">'
-                f'<label for="{input_id}"><span aria-hidden="true">{icon}</span> {html.escape(label)}</label>'
+                f'<label for="{input_id}"><span aria-hidden="true">{html.escape(icon)}</span> {html.escape(label)}</label>'
                 f'<p id="{desc_id}" class="option-desc">{html.escape(description)}</p>'
                 "</div>"
                 "</div>"
@@ -730,7 +731,7 @@ input[type="submit"]:hover {
                 (func.__doc__ or "No description").strip().splitlines()[0].strip()
             )
             unsafe_badge = (
-                '<span class="unsafe-badge"><span aria-hidden="true">⚠️</span> Unsafe</span>'
+                '<span class="unsafe-badge"><span aria-hidden="true">⚠️</span> Unsafe</span> '
                 if name in MCP_UNSAFE
                 else ""
             )

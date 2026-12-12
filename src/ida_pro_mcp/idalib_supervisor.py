@@ -241,6 +241,10 @@ class WorkerSession:
         return self.process is not None and self.process.poll() is None
 
 
+class _WorkerConnectError(ConnectionError):
+    """The socket failed to connect before any request bytes were sent."""
+
+
 class IdalibSupervisor:
     def __init__(
         self,
@@ -255,8 +259,8 @@ class IdalibSupervisor:
         self.sessions: dict[str, WorkerSession] = {}
         self.path_to_session: dict[str, str] = {}
         self._schema_worker: WorkerSession | None = None
-        self._tools_cache: dict[tuple[str, ...], list[dict]] = {}
-        self._resources_cache: dict[str, list[dict]] = {}
+        self._tools_cache: dict[tuple[str, ...], str] = {}
+        self._resources_cache: dict[str, str] = {}
         self._http_pool: dict[tuple[str, int, float | None], deque[http.client.HTTPConnection]] = {}
         self._http_pool_lock = RLock()
         self._lock = RLock()
@@ -396,7 +400,8 @@ class IdalibSupervisor:
 
     def _terminate_worker(self, worker: WorkerSession) -> None:
         self._close_worker_conns(worker.host, worker.port)
-        worker.last_healthy_at = None
+        with self._lock:
+            worker.last_healthy_at = None
         if worker.backend != "worker" or not worker.owned:
             return
         proc = worker.process
@@ -539,19 +544,27 @@ class IdalibSupervisor:
             "Accept": "application/json, text/event-stream",
             "Connection": "keep-alive",
         }
+        is_tool_call = payload.get("method") == "tools/call"
         conn, reused = self._acquire_worker_conn(worker.host, worker.port, timeout)
         while True:
             keep_conn = False
             try:
+                if is_tool_call and not reused:
+                    try:
+                        conn.connect()
+                    except OSError as exc:
+                        raise _WorkerConnectError(str(exc)) from exc
                 conn.request("POST", path, body, headers)
                 response = conn.getresponse()
                 raw = response.read().decode("utf-8")
                 if response.status >= 400:
-                    worker.last_healthy_at = None
+                    with self._lock:
+                        worker.last_healthy_at = None
                     raise RuntimeError(f"HTTP {response.status} {response.reason}: {raw}")
                 keep_conn = not getattr(response, "will_close", False)
-                worker.last_healthy_at = time.monotonic()
-                worker.unresponsive_since = None
+                with self._lock:
+                    worker.last_healthy_at = time.monotonic()
+                    worker.unresponsive_since = None
                 if response.status == 202 and not raw.strip():
                     return {}
                 return json.loads(raw)
@@ -560,14 +573,17 @@ class IdalibSupervisor:
                     conn.close()
                 except Exception:
                     pass
-                if reused:
+                # A tool may already have changed the database when the response is lost.
+                if reused and not is_tool_call:
                     conn = http.client.HTTPConnection(worker.host, worker.port, timeout=timeout)
                     reused = False
                     continue
-                worker.last_healthy_at = None
+                with self._lock:
+                    worker.last_healthy_at = None
                 raise
             except Exception:
-                worker.last_healthy_at = None
+                with self._lock:
+                    worker.last_healthy_at = None
                 raise
             finally:
                 if keep_conn:
@@ -810,7 +826,8 @@ class IdalibSupervisor:
         result["rpc_ping"] = True
         result["reachable"] = True
         result["state"] = "ok"
-        session.last_healthy_at = time.monotonic()
+        with self._lock:
+            session.last_healthy_at = time.monotonic()
         return result
 
     @staticmethod
@@ -832,15 +849,16 @@ class IdalibSupervisor:
 
     def _record_health_state(self, session: WorkerSession, state: str) -> bool:
         """Track how long a live worker has been silent. Returns True if wedged."""
-        if state != "busy":
-            session.unresponsive_since = None
-            return False
-        now = time.monotonic()
-        if session.unresponsive_since is None:
-            session.unresponsive_since = now
-        if WORKER_WEDGED_GRACE_SEC <= 0:
-            return False
-        return (now - session.unresponsive_since) >= WORKER_WEDGED_GRACE_SEC
+        with self._lock:
+            if state != "busy":
+                session.unresponsive_since = None
+                return False
+            now = time.monotonic()
+            if session.unresponsive_since is None:
+                session.unresponsive_since = now
+            if WORKER_WEDGED_GRACE_SEC <= 0:
+                return False
+            return (now - session.unresponsive_since) >= WORKER_WEDGED_GRACE_SEC
 
     def _unregister_session_locked(self, session_id: str) -> WorkerSession | None:
         session = self.sessions.pop(session_id, None)
@@ -1176,13 +1194,16 @@ class IdalibSupervisor:
         session = self.peek_session(database)
         # Fast path: reuse cached liveness state within TTL for live workers so
         # warm sessions avoid a redundant pre-call health probe on every RPC.
+        with self._lock:
+            last_healthy_at = session.last_healthy_at
         if (
             WORKER_HEALTH_CACHE_TTL_SEC > 0
-            and session.last_healthy_at is not None
-            and (time.monotonic() - session.last_healthy_at) < WORKER_HEALTH_CACHE_TTL_SEC
+            and last_healthy_at is not None
+            and (time.monotonic() - last_healthy_at) < WORKER_HEALTH_CACHE_TTL_SEC
             and not self._process_exited(session)
         ):
-            session.last_accessed = datetime.now()
+            with self._lock:
+                session.last_accessed = datetime.now()
             return session
         # Short timeouts: a busy worker is forwarded to anyway, so waiting
         # longer here only adds latency to every call.
@@ -1194,8 +1215,9 @@ class IdalibSupervisor:
         state = self._health_state(health)
         wedged = self._record_health_state(session, state)
         if state == "ok":
-            session.last_healthy_at = time.monotonic()
-            session.last_accessed = datetime.now()
+            with self._lock:
+                session.last_healthy_at = time.monotonic()
+                session.last_accessed = datetime.now()
             return session
         if state == "busy":
             if not wedged:
@@ -1206,14 +1228,16 @@ class IdalibSupervisor:
                     session.session_id,
                     health.get("failed_probe"),
                 )
-                session.last_accessed = datetime.now()
+                with self._lock:
+                    session.last_accessed = datetime.now()
                 return session
             # Silent past the grace window: confirm with generous timeouts
             # before killing a process that may still be working.
             confirmed = self._probe_session_health_retrying(session)
             if self._health_state(confirmed) == "ok":
                 self._record_health_state(session, "ok")
-                session.last_accessed = datetime.now()
+                with self._lock:
+                    session.last_accessed = datetime.now()
                 return session
             logger.warning(
                 "Worker session %s unresponsive for over %.0fs; reaping",
@@ -1351,16 +1375,17 @@ class IdalibSupervisor:
         cache_key = tuple(sorted(getattr(self.mcp._enabled_extensions, "data", set())))
         with self._lock:
             cached = self._tools_cache.get(cache_key)
-            if cached is not None:
-                return list(cached)
+        if cached is not None:
+            return json.loads(cached)
         worker = self._schema_or_idle_worker()
         response = self._worker_rpc(worker, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = response.get("result", {}).get("tools", [])
         filtered = [t for t in tools if t.get("name") not in IDB_MANAGEMENT_TOOLS]
         injected = [self._inject_database_arg(t) for t in filtered]
+        cached = json.dumps(injected, separators=(",", ":"))
         with self._lock:
-            self._tools_cache[cache_key] = injected
-        return list(injected)
+            self._tools_cache[cache_key] = cached
+        return json.loads(cached)
 
     def _inject_database_arg(self, tool: dict) -> dict:
         tool = dict(tool)
@@ -1383,15 +1408,16 @@ class IdalibSupervisor:
     def worker_resources(self, method: str) -> list[dict]:
         with self._lock:
             cached = self._resources_cache.get(method)
-            if cached is not None:
-                return list(cached)
+        if cached is not None:
+            return json.loads(cached)
         worker = self._schema_or_idle_worker()
         response = self._worker_rpc(worker, {"jsonrpc": "2.0", "id": 1, "method": method})
         key = "resources" if method == "resources/list" else "resourceTemplates"
         items = response.get("result", {}).get(key, [])
+        cached = json.dumps(items, separators=(",", ":"))
         with self._lock:
-            self._resources_cache[method] = items
-        return list(items)
+            self._resources_cache[method] = cached
+        return json.loads(cached)
 
 
 mcp = McpServer("ida-pro-mcp")
@@ -1578,9 +1604,9 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
     except socket.timeout:
         with sup._lock:
             wedged = sup._record_health_state(session, "busy")
-        if wedged:
-            with sup._lock:
+            if wedged:
                 session.last_healthy_at = None
+        if wedged:
             try:
                 sup.resolve_session(database)
             except Exception as e:
@@ -1597,7 +1623,7 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
             return _jsonrpc_result(
                 request_id, _call_tool_result({"error": str(e)}, is_error=True)
             )
-        if replacement is not session:
+        if replacement is not session and isinstance(transport_err, _WorkerConnectError):
             try:
                 result = sup._worker_rpc(replacement, forwarded, timeout=timeout)
                 with sup._lock:

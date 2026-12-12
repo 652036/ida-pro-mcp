@@ -71,6 +71,14 @@ def format_tool_content_summary(result: Any, *, truncated: bool = False) -> str:
     return f"{prefix} returned in structuredContent."
 
 
+class _LegacyDualPayload(dict):
+    """Carry our serialized structured data without placing private fields on the wire."""
+
+    def __init__(self, envelope: dict[str, Any], serialized_structured: str):
+        super().__init__(envelope)
+        self.serialized_structured = serialized_structured
+
+
 def build_tool_call_envelope(
     result: Any,
     *,
@@ -95,16 +103,19 @@ def build_tool_call_envelope(
             "isError": False,
         }
 
-    structured = result if isinstance(result, dict) else {"result": result}
-    if _legacy_dual_payload_enabled():
-        text = json.dumps(result, separators=(",", ":"))
-    else:
-        text = format_tool_content_summary(result)
-    return {
+    is_object = isinstance(result, dict)
+    structured = result if is_object else {"result": result}
+    legacy = _legacy_dual_payload_enabled()
+    text = json.dumps(result, separators=(",", ":")) if legacy else format_tool_content_summary(result)
+    envelope = {
         "content": [{"type": "text", "text": text}],
         "structuredContent": structured,
         "isError": False,
     }
+    if legacy:
+        serialized_structured = text if is_object else '{"result":' + text + "}"
+        return _LegacyDualPayload(envelope, serialized_structured)
+    return envelope
 
 class McpRpcRegistry(JsonRpcRegistry):
     """JSON-RPC registry with custom error handling for MCP tools"""
@@ -1326,12 +1337,11 @@ class McpServer:
     def _get_resource_regex(self, pattern: str) -> re.Pattern[str]:
         with self._resource_regex_cache_lock:
             compiled = self._resource_regex_cache.get(pattern)
-        if compiled is None:
-            regex_pattern = re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", pattern)
-            compiled = re.compile(f"^{regex_pattern}$")
-            with self._resource_regex_cache_lock:
+            if compiled is None:
+                regex_pattern = re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", pattern)
+                compiled = re.compile(f"^{regex_pattern}$")
                 self._resource_regex_cache[pattern] = compiled
-        return compiled
+            return compiled
 
     def _mcp_resources_read(self, uri: str, _meta: dict | None = None) -> dict:
         """MCP resources/read method"""
