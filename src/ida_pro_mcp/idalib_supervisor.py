@@ -20,7 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -258,6 +258,10 @@ class IdalibSupervisor:
         self.worker_args = worker_args or []
         self.sessions: dict[str, WorkerSession] = {}
         self.path_to_session: dict[str, str] = {}
+        self._cancel_executor = ThreadPoolExecutor(
+            max_workers=8,
+            thread_name_prefix="idalib-cancel",
+        )
         self._schema_worker: WorkerSession | None = None
         self._tools_cache: dict[tuple[str, ...], str] = {}
         self._resources_cache: dict[str, str] = {}
@@ -594,21 +598,30 @@ class IdalibSupervisor:
                     except Exception:
                         pass
 
-    def forward_cancellation(self, payload: dict[str, Any]) -> None:
-        """Best-effort fire-and-forget forwarding of notifications/cancelled to active workers."""
+    def forward_cancellation(self, payload: dict[str, Any]) -> list[Future]:
+        """Best-effort async fan-out of notifications/cancelled to active workers."""
         with self._lock:
             active_sessions = list(self.sessions.values())
+
+        def _send_one(target: WorkerSession) -> None:
+            try:
+                self._worker_rpc(target, payload, timeout=2.0)
+            except Exception:
+                logger.debug(
+                    "Best-effort cancellation forward failed for session %s",
+                    target.session_id,
+                    exc_info=True,
+                )
+
+        futures: list[Future] = []
         for session in active_sessions:
             if self._process_exited(session):
                 continue
             try:
-                self._worker_rpc(session, payload, timeout=2.0)
-            except Exception:
-                logger.debug(
-                    "Best-effort cancellation forward failed for session %s",
-                    session.session_id,
-                    exc_info=True,
-                )
+                futures.append(self._cancel_executor.submit(_send_one, session))
+            except RuntimeError:
+                break
+        return futures
 
     def call_worker_tool(
         self,
@@ -1560,14 +1573,37 @@ def _busy_timeout_error_response(request_id: Any, database: str) -> dict[str, An
 
 def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
     sup = _require_supervisor()
-    params = request_obj.get("params") or {}
-    tool_name = params.get("name", "")
     request_id = request_obj.get("id")
+    is_notification = "id" not in request_obj
+    params = request_obj.get("params")
+    if not isinstance(params, dict):
+        return _jsonrpc_error(
+            request_id,
+            -32602,
+            "Invalid params: tools/call params must be a JSON object",
+            is_notification=is_notification,
+        )
+
+    tool_name = params.get("name", "")
+    if not isinstance(tool_name, str) or not tool_name:
+        return _jsonrpc_error(
+            request_id,
+            -32602,
+            "Invalid params: 'name' must be a non-empty string",
+            is_notification=is_notification,
+        )
 
     if tool_name in IDB_MANAGEMENT_TOOLS:
         return _original_dispatch(request_obj)
 
     raw_arguments = params.get("arguments")
+    if raw_arguments is not None and not isinstance(raw_arguments, dict):
+        return _jsonrpc_error(
+            request_id,
+            -32602,
+            "Invalid params: 'arguments' must be a JSON object",
+            is_notification=is_notification,
+        )
     if isinstance(raw_arguments, dict):
         database = raw_arguments.get(_DATABASE_ARG)
         arguments = {k: v for k, v in raw_arguments.items() if k != _DATABASE_ARG}
@@ -1575,9 +1611,11 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
         database = None
         arguments = {}
     if not isinstance(database, str) or not database:
-        return _jsonrpc_result(
+        return _jsonrpc_error(
             request_id,
-            _call_tool_result({"error": _DATABASE_REQUIRED_ERROR}, is_error=True),
+            -32602,
+            _DATABASE_REQUIRED_ERROR,
+            is_notification=is_notification,
         )
     try:
         session = sup.peek_session(database)

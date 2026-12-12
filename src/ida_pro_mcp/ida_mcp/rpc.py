@@ -207,19 +207,132 @@ def _cache_output(
     return True
 
 
+def _exceeds_json_char_limit(value: Any, limit: int) -> bool:
+    """Return True if json.dumps(value) could exceed `limit` characters.
+
+    Uses a conservative upper bound so small/medium payloads avoid calling
+    json.dumps() just to measure length, while never missing an oversized payload.
+    """
+    remaining = limit
+
+    def _consume(v: Any) -> bool:
+        nonlocal remaining
+        if v is None:
+            remaining -= 4
+        elif isinstance(v, bool):
+            remaining -= 5
+        elif isinstance(v, int):
+            remaining -= len(str(v))
+        elif isinstance(v, float):
+            remaining -= 24
+        elif isinstance(v, str):
+            # Worst-case JSON escaping (ensure_ascii=True) is 6 chars per char + 2 quotes
+            remaining -= len(v) * 6 + 2
+        elif isinstance(v, list):
+            remaining -= 2
+            if remaining < 0:
+                return True
+            for item in v:
+                remaining -= 2  # ", "
+                if remaining < 0 or _consume(item):
+                    return True
+        elif isinstance(v, dict):
+            remaining -= 2
+            if remaining < 0:
+                return True
+            for k, val in v.items():
+                if not isinstance(k, str):
+                    return True
+                remaining -= len(k) * 6 + 6  # quotes + ": " + ", "
+                if remaining < 0 or _consume(val):
+                    return True
+        else:
+            return True
+        return remaining < 0
+
+    return _consume(value)
+
+
+def _limit_text_only_response(response: dict) -> dict:
+    content = response.get("content")
+    if not isinstance(content, list) or not content:
+        return response
+
+    text_blocks = [
+        block.get("text", "")
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    ]
+    if not text_blocks:
+        return response
+
+    combined_text = (
+        response.serialized_structured
+        if isinstance(response, _LegacyDualPayload)
+        else ("\n".join(text_blocks) if len(text_blocks) > 1 else text_blocks[0])
+    )
+    if len(combined_text) <= OUTPUT_LIMIT_MAX_CHARS:
+        return response
+
+    has_structured_payload = False
+    raw_payload: Any = combined_text
+    if isinstance(response, _LegacyDualPayload) and response.has_raw_result:
+        raw_payload = response.raw_result
+        has_structured_payload = True
+    else:
+        try:
+            raw_payload = json.loads(combined_text)
+            has_structured_payload = True
+        except Exception:
+            raw_payload = combined_text
+
+    output_id = _generate_output_id()
+    cached = _cache_output(
+        output_id,
+        raw_payload,
+        serialized_bytes=len(combined_text.encode("utf-8")),
+    )
+    download_meta = _build_download_meta(output_id, len(combined_text))
+    if not cached:
+        download_meta["cached"] = False
+
+    if has_structured_payload:
+        _, preview_text = _truncate_value_with_serialized(raw_payload)
+    else:
+        suffix = f"... [{len(combined_text)} chars total]"
+        keep = max(0, OUTPUT_LIMIT_PREVIEW_MAX_CHARS - len(suffix))
+        preview_text = combined_text[:keep] + suffix
+
+    return {
+        "content": [
+            {"type": "text", "text": preview_text},
+            {"type": "text", "text": download_meta["download_hint"]},
+        ],
+        "isError": False,
+        "_meta": {"ida_mcp": download_meta},
+    }
+
+
 def _limit_output_response(response: dict) -> dict:
     if response.get("isError"):
         return response
 
     structured = response.get("structuredContent")
     if structured is None:
-        return response
+        return _limit_text_only_response(response)
 
-    serialized = (
-        response.serialized_structured
-        if isinstance(response, _LegacyDualPayload)
-        else json.dumps(structured)
-    )
+    if isinstance(response, _LegacyDualPayload):
+        if response.serialized_structured is not None:
+            serialized = response.serialized_structured
+        else:
+            if not _exceeds_json_char_limit(structured, OUTPUT_LIMIT_MAX_CHARS):
+                return response
+            serialized = json.dumps(structured)
+    else:
+        serialized = json.dumps(structured)
+
     if len(serialized) <= OUTPUT_LIMIT_MAX_CHARS:
         return response
 

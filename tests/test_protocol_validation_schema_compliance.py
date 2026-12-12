@@ -110,10 +110,16 @@ class FramingAndNullIdTests(unittest.TestCase):
 class CancellationForwardingTests(unittest.TestCase):
     def test_dispatch_proxy_forwards_notifications_cancelled(self):
         forwarded = []
+        done = threading.Event()
+
+        def _capture(payload, timeout=None):
+            forwarded.append(payload)
+            done.set()
+
         with patch.object(
             server_mod,
             "_proxy_to_ida",
-            side_effect=lambda payload, timeout=None: forwarded.append(payload),
+            side_effect=_capture,
         ):
             res = server_mod.dispatch_proxy(
                 {
@@ -122,6 +128,7 @@ class CancellationForwardingTests(unittest.TestCase):
                     "params": {"requestId": 42, "reason": "stop"},
                 }
             )
+            self.assertTrue(done.wait(timeout=2.0))
         self.assertIsNone(res)
         self.assertEqual(len(forwarded), 1)
         self.assertEqual(forwarded[0]["method"], "notifications/cancelled")
@@ -144,7 +151,14 @@ class CancellationForwardingTests(unittest.TestCase):
         )
         sup.sessions["w1"] = worker
         forwarded = []
-        sup._worker_rpc = lambda w, payload, timeout=None: forwarded.append((w.session_id, payload)) or {}  # type: ignore[method-assign]
+        done = threading.Event()
+
+        def _capture_worker(w, payload, timeout=None):
+            forwarded.append((w.session_id, payload))
+            done.set()
+            return {}
+
+        sup._worker_rpc = _capture_worker  # type: ignore[method-assign]
 
         old_sup = supmod.supervisor
         supmod.supervisor = sup
@@ -156,6 +170,7 @@ class CancellationForwardingTests(unittest.TestCase):
                     "params": {"requestId": 99, "reason": "abort"},
                 }
             )
+            self.assertTrue(done.wait(timeout=2.0))
         finally:
             supmod.supervisor = old_sup
 
