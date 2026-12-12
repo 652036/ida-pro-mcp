@@ -137,7 +137,11 @@ class JsonRpcRegistry:
         is_notification = "id" not in request
         params: JsonRpcParams = request.get("params")
 
-        log_method = _LOG_REQUESTS and method not in _LOG_SKIP_METHODS
+        log_method = (
+            _LOG_REQUESTS
+            and method not in _LOG_SKIP_METHODS
+            and logger.isEnabledFor(logging.DEBUG)
+        )
         if log_method:
             params_str = json.dumps(params, default=str)
             if len(params_str) > 200:

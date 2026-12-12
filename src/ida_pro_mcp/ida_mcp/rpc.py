@@ -108,8 +108,10 @@ def _truncate_value_with_limits(
     return value
 
 
-def _truncate_value(value: Any, depth: int = 0) -> Any:
-    """Build a schema-preserving preview bounded across the whole value.
+def _truncate_value_with_serialized(
+    value: Any, depth: int = 0
+) -> tuple[Any, str | None]:
+    """Build a schema-preserving preview and return its serialized JSON when computed.
 
     Uses a fast-path check on the loosest tier followed by binary search over
     the remaining tiers, guaranteeing at most 3 JSON serialization checks.
@@ -122,26 +124,40 @@ def _truncate_value(value: Any, depth: int = 0) -> Any:
         (0, 0),
     )
     first = _truncate_value_with_limits(value, depth, limits[0][0], limits[0][1])
-    if len(json.dumps(first)) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
-        return first
+    first_serialized = json.dumps(first)
+    if len(first_serialized) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
+        return first, first_serialized
 
     lo = 1
     hi = len(limits) - 2  # Exclude (0, 0) guaranteed fallback
     best: Any = None
+    best_serialized: str | None = None
     while lo <= hi:
         mid = (lo + hi) // 2
         candidate = _truncate_value_with_limits(
             value, depth, limits[mid][0], limits[mid][1]
         )
-        if len(json.dumps(candidate)) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
+        candidate_serialized = json.dumps(candidate)
+        if len(candidate_serialized) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
             best = candidate
+            best_serialized = candidate_serialized
             hi = mid - 1
         else:
             lo = mid + 1
 
     if best is not None:
-        return best
-    return _truncate_value_with_limits(value, depth, 0, 0)
+        return best, best_serialized
+    return _truncate_value_with_limits(value, depth, 0, 0), None
+
+
+def _truncate_value(value: Any, depth: int = 0) -> Any:
+    """Build a schema-preserving preview bounded across the whole value.
+
+    Uses a fast-path check on the loosest tier followed by binary search over
+    the remaining tiers, guaranteeing at most 3 JSON serialization checks.
+    """
+    preview, _ = _truncate_value_with_serialized(value, depth)
+    return preview
 
 
 def _build_download_meta(output_id: str, total_chars: int) -> dict:
@@ -199,6 +215,36 @@ def _cache_output(
     return True
 
 
+def _extract_serialized_text(response: dict, structured: Any) -> str | None:
+    content = response.get("content")
+    if not isinstance(content, list) or not content:
+        return None
+    first = content[0]
+    if not isinstance(first, dict) or first.get("type") != "text":
+        return None
+    text = first.get("text")
+    if not isinstance(text, str) or not text:
+        return None
+    # Modern MCP mode places a compact summary ("Structured result ...") in
+    # content[0]["text"] rather than the serialized payload; fall back to
+    # serializing structuredContent in that case so truncation still triggers.
+    if text.startswith(("Structured result", "Truncated structured result")):
+        return None
+    if isinstance(structured, dict):
+        if text[0] in ("{", "["):
+            return text
+        if len(structured) == 1 and "result" in structured:
+            val = structured["result"]
+            if val is None or isinstance(val, (bool, int, float)):
+                return text
+            if isinstance(val, str) and (len(val) <= 120 or text[0] == '"'):
+                return text
+        return None
+    if isinstance(structured, list) and text[0] == "[":
+        return text
+    return None
+
+
 def _limit_output_response(response: dict) -> dict:
     if response.get("isError"):
         return response
@@ -207,7 +253,9 @@ def _limit_output_response(response: dict) -> dict:
     if structured is None:
         return response
 
-    serialized = json.dumps(structured)
+    serialized = _extract_serialized_text(response, structured)
+    if serialized is None:
+        serialized = json.dumps(structured)
     if len(serialized) <= OUTPUT_LIMIT_MAX_CHARS:
         return response
 
@@ -218,16 +266,19 @@ def _limit_output_response(response: dict) -> dict:
         serialized_bytes=len(serialized.encode("utf-8")),
     )
 
-    preview = _truncate_value(structured)
+    preview, preview_serialized = _truncate_value_with_serialized(structured)
     download_meta = _build_download_meta(output_id, len(serialized))
     if not cached:
         download_meta["cached"] = False
 
-    summary_text = (
-        json.dumps(preview, separators=(",", ":"))
-        if _legacy_dual_payload_enabled()
-        else format_tool_content_summary(preview, truncated=True)
-    )
+    if _legacy_dual_payload_enabled():
+        summary_text = (
+            preview_serialized
+            if preview_serialized is not None
+            else json.dumps(preview, separators=(",", ":"))
+        )
+    else:
+        summary_text = format_tool_content_summary(preview, truncated=True)
     content = [{
         "type": "text",
         "text": summary_text,
