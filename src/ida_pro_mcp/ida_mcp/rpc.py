@@ -12,7 +12,7 @@ from .zeromcp import (
     format_tool_content_summary,
     get_current_request_external_base_url,
 )
-from .zeromcp.mcp import _legacy_dual_payload_enabled
+from .zeromcp.mcp import _LegacyDualPayload, _legacy_dual_payload_enabled
 
 MCP_UNSAFE: set[str] = set()
 MCP_EXTENSIONS: dict[str, set[str]] = {}  # group -> set of function names
@@ -108,8 +108,8 @@ def _truncate_value_with_limits(
     return value
 
 
-def _truncate_value(value: Any, depth: int = 0) -> Any:
-    """Build a schema-preserving preview bounded across the whole value.
+def _truncate_value_with_serialized(value: Any, depth: int = 0) -> tuple[Any, str]:
+    """Build a schema-preserving preview and return it with its serialized JSON.
 
     Uses a fast-path check on the loosest tier followed by binary search over
     the remaining tiers, guaranteeing at most 3 JSON serialization checks.
@@ -122,26 +122,34 @@ def _truncate_value(value: Any, depth: int = 0) -> Any:
         (0, 0),
     )
     first = _truncate_value_with_limits(value, depth, limits[0][0], limits[0][1])
-    if len(json.dumps(first)) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
-        return first
+    first_serialized = json.dumps(first)
+    if len(first_serialized) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
+        return first, first_serialized
 
     lo = 1
     hi = len(limits) - 2  # Exclude (0, 0) guaranteed fallback
-    best: Any = None
+    best: tuple[Any, str] | None = None
     while lo <= hi:
         mid = (lo + hi) // 2
         candidate = _truncate_value_with_limits(
             value, depth, limits[mid][0], limits[mid][1]
         )
-        if len(json.dumps(candidate)) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
-            best = candidate
+        candidate_serialized = json.dumps(candidate)
+        if len(candidate_serialized) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
+            best = (candidate, candidate_serialized)
             hi = mid - 1
         else:
             lo = mid + 1
 
     if best is not None:
         return best
-    return _truncate_value_with_limits(value, depth, 0, 0)
+    fallback = _truncate_value_with_limits(value, depth, 0, 0)
+    return fallback, json.dumps(fallback)
+
+
+def _truncate_value(value: Any, depth: int = 0) -> Any:
+    """Build a schema-preserving preview bounded across the whole value."""
+    return _truncate_value_with_serialized(value, depth)[0]
 
 
 def _build_download_meta(output_id: str, total_chars: int) -> dict:
@@ -207,7 +215,11 @@ def _limit_output_response(response: dict) -> dict:
     if structured is None:
         return response
 
-    serialized = json.dumps(structured)
+    serialized = (
+        response.serialized_structured
+        if isinstance(response, _LegacyDualPayload)
+        else json.dumps(structured)
+    )
     if len(serialized) <= OUTPUT_LIMIT_MAX_CHARS:
         return response
 
@@ -218,13 +230,13 @@ def _limit_output_response(response: dict) -> dict:
         serialized_bytes=len(serialized.encode("utf-8")),
     )
 
-    preview = _truncate_value(structured)
+    preview, preview_serialized = _truncate_value_with_serialized(structured)
     download_meta = _build_download_meta(output_id, len(serialized))
     if not cached:
         download_meta["cached"] = False
 
     summary_text = (
-        json.dumps(preview, separators=(",", ":"))
+        preview_serialized
         if _legacy_dual_payload_enabled()
         else format_tool_content_summary(preview, truncated=True)
     )

@@ -383,6 +383,7 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
   <title>IDA Pro MCP Config</title>
   <style>
 :root {
+  color-scheme: light dark;
   --bg: #ffffff;
   --surface: #f8f9fa;
   --text: #1a1a1a;
@@ -397,12 +398,15 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
   --secondary-bg: #f0f2f5;
   --secondary-hover: #e2e6ea;
   --secondary-text: #1a1a1a;
-  --secondary-border: #b8c0cc;
+  --secondary-border: #6e7781;
   --input-bg: #ffffff;
   --input-text: #1a1a1a;
   --input-border: #8c959f;
   --hover: #f5f5f5;
   --focus-ring: #0052cc;
+  --unsafe-text: #8a3c00;
+  --unsafe-bg: #fff4e5;
+  --unsafe-border: #b25e09;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -421,12 +425,15 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
     --secondary-bg: #2a2a2a;
     --secondary-hover: #363636;
     --secondary-text: #e0e0e0;
-    --secondary-border: #666666;
+    --secondary-border: #8c959f;
     --input-bg: #242424;
     --input-text: #e0e0e0;
     --input-border: #767676;
     --hover: #2a2a2a;
     --focus-ring: #7cc4ff;
+    --unsafe-text: #ffd199;
+    --unsafe-bg: #3d2600;
+    --unsafe-border: #d9822b;
   }
 }
 
@@ -546,6 +553,29 @@ legend {
   flex-shrink: 0;
 }
 
+.tool-option > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.unsafe-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.05rem 0.4rem;
+  margin-right: 0.35rem;
+  border-radius: 4px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  color: var(--unsafe-text);
+  background: var(--unsafe-bg);
+  border: 1px solid var(--unsafe-border);
+  vertical-align: baseline;
+}
+
 input[type="checkbox"],
 input[type="radio"] {
   accent-color: var(--accent);
@@ -614,7 +644,7 @@ input[type="submit"] {
   padding: 0.55rem 1.4rem;
   background: var(--btn-bg);
   color: var(--btn-text);
-  border: none;
+  border: 1px solid transparent;
   border-radius: 4px;
   cursor: pointer;
   font-size: 0.95rem;
@@ -647,21 +677,24 @@ input[type="submit"]:hover {
         cors_options = [
             (
                 "unrestricted",
-                "⛔ Unrestricted",
+                "⛔",
+                "Unrestricted",
                 "Any website can make requests to this server. A malicious site you visit could access or modify your IDA database.",
             ),
             (
                 "local",
-                "🏠 Local apps only",
+                "🏠",
+                "Local apps only",
                 "Only web apps running on localhost can connect. Remote websites are blocked, but local development tools work.",
             ),
             (
                 "direct",
-                "🔒 Direct connections only",
+                "🔒",
+                "Direct connections only",
                 "Browser-based requests are blocked. Only direct clients like curl, MCP tools, or Claude Desktop can connect.",
             ),
         ]
-        for value, label, description in cors_options:
+        for value, icon, label, description in cors_options:
             escaped_value = html.escape(value)
             input_id = f"cors-{escaped_value}"
             desc_id = f"{input_id}-desc"
@@ -671,7 +704,7 @@ input[type="submit"]:hover {
                 f'<input type="radio" id="{input_id}" name="cors_policy" '
                 f'value="{escaped_value}" aria-describedby="{desc_id}"{checked}>'
                 '<div class="cors-option-body">'
-                f'<label for="{input_id}">{html.escape(label)}</label>'
+                f'<label for="{input_id}"><span aria-hidden="true">{html.escape(icon)}</span> {html.escape(label)}</label>'
                 f'<p id="{desc_id}" class="option-desc">{html.escape(description)}</p>'
                 "</div>"
                 "</div>"
@@ -686,7 +719,7 @@ input[type="submit"]:hover {
   <button type="button" class="quick-btn" onclick="setTools('disable-unsafe')">Disable unsafe</button>
 </div>"""
 
-        body += "<h2>Enabled Tools</h2>"
+        body += "<fieldset><legend>Enabled Tools</legend>"
         body += (
             '<p class="help-text">'
             '<a href="/profile.txt" download>Export as --profile file</a>'
@@ -697,17 +730,22 @@ input[type="submit"]:hover {
             description = (
                 (func.__doc__ or "No description").strip().splitlines()[0].strip()
             )
-            unsafe_prefix = "⚠️ " if name in MCP_UNSAFE else ""
+            unsafe_badge = (
+                '<span class="unsafe-badge"><span aria-hidden="true">⚠️</span> Unsafe</span> '
+                if name in MCP_UNSAFE
+                else ""
+            )
             checked = " checked" if name in self.mcp_server.tools.methods else ""
             unsafe_attr = " data-unsafe" if name in MCP_UNSAFE else ""
             body += (
                 '<label class="tool-option">'
                 f"<input type='checkbox' name='{html.escape(name)}' "
                 f"value='{html.escape(name)}'{checked}{unsafe_attr} data-tool>"
-                f"<span>{unsafe_prefix}{html.escape(name)}: {html.escape(description)}</span>"
+                f"<span>{unsafe_badge}{html.escape(name)}: {html.escape(description)}</span>"
                 "</label>"
             )
         body += quick_select
+        body += "</fieldset>"
         body += '<input type="submit" value="Save">'
 
         body += "<h2>Import Profile</h2>"

@@ -71,6 +71,14 @@ def format_tool_content_summary(result: Any, *, truncated: bool = False) -> str:
     return f"{prefix} returned in structuredContent."
 
 
+class _LegacyDualPayload(dict):
+    """Carry our serialized structured data without placing private fields on the wire."""
+
+    def __init__(self, envelope: dict[str, Any], serialized_structured: str):
+        super().__init__(envelope)
+        self.serialized_structured = serialized_structured
+
+
 def build_tool_call_envelope(
     result: Any,
     *,
@@ -95,16 +103,19 @@ def build_tool_call_envelope(
             "isError": False,
         }
 
-    structured = result if isinstance(result, dict) else {"result": result}
-    if _legacy_dual_payload_enabled():
-        text = json.dumps(result, separators=(",", ":"))
-    else:
-        text = format_tool_content_summary(result)
-    return {
+    is_object = isinstance(result, dict)
+    structured = result if is_object else {"result": result}
+    legacy = _legacy_dual_payload_enabled()
+    text = json.dumps(result, separators=(",", ":")) if legacy else format_tool_content_summary(result)
+    envelope = {
         "content": [{"type": "text", "text": text}],
         "structuredContent": structured,
         "isError": False,
     }
+    if legacy:
+        serialized_structured = text if is_object else '{"result":' + text + "}"
+        return _LegacyDualPayload(envelope, serialized_structured)
+    return envelope
 
 class McpRpcRegistry(JsonRpcRegistry):
     """JSON-RPC registry with custom error handling for MCP tools"""
@@ -866,6 +877,8 @@ class McpServer:
         self._extensions_registry = extensions if extensions is not None else {}  # group -> set of tool names
         self._tool_schema_cache: dict[str, tuple[Callable, dict[str, Any]]] = {}
         self._tool_schema_cache_lock = threading.Lock()
+        self._resource_regex_cache: dict[str, re.Pattern[str]] = {}
+        self._resource_regex_cache_lock = threading.Lock()
         self.require_streamable_http_session = False
 
         # Register MCP protocol methods with correct names
@@ -913,6 +926,8 @@ class McpServer:
     def resource(self, uri: str) -> Callable[[Callable], Callable]:
         def decorator(func: Callable) -> Callable:
             setattr(func, "__resource_uri__", uri)
+            with self._resource_regex_cache_lock:
+                self._resource_regex_cache.pop(uri, None)
             return self.resources.method(func)
         return decorator
 
@@ -1319,18 +1334,22 @@ class McpServer:
 
         return {"resourceTemplates": templates}
 
+    def _get_resource_regex(self, pattern: str) -> re.Pattern[str]:
+        with self._resource_regex_cache_lock:
+            compiled = self._resource_regex_cache.get(pattern)
+            if compiled is None:
+                regex_pattern = re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", pattern)
+                compiled = re.compile(f"^{regex_pattern}$")
+                self._resource_regex_cache[pattern] = compiled
+            return compiled
+
     def _mcp_resources_read(self, uri: str, _meta: dict | None = None) -> dict:
         """MCP resources/read method"""
 
         # Try to match URI against all registered resource patterns
         for func_name, func in self.resources.methods.items():
             pattern: str = getattr(func, "__resource_uri__")
-
-            # Convert pattern to regex, replacing {param} with named capture groups
-            regex_pattern = re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", pattern)
-            regex_pattern = f"^{regex_pattern}$"
-
-            match = re.match(regex_pattern, uri)
+            match = self._get_resource_regex(pattern).match(uri)
             if match:
                 # Found matching resource - call it via JSON-RPC
                 params = list(match.groupdict().values())

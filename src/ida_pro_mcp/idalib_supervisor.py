@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-import copy
 import http.client
 import importlib.util
 import json
@@ -242,6 +241,10 @@ class WorkerSession:
         return self.process is not None and self.process.poll() is None
 
 
+class _WorkerConnectError(ConnectionError):
+    """The socket failed to connect before any request bytes were sent."""
+
+
 class IdalibSupervisor:
     def __init__(
         self,
@@ -256,8 +259,8 @@ class IdalibSupervisor:
         self.sessions: dict[str, WorkerSession] = {}
         self.path_to_session: dict[str, str] = {}
         self._schema_worker: WorkerSession | None = None
-        self._tools_cache: dict[tuple[str, ...], list[dict]] = {}
-        self._resources_cache: dict[str, list[dict]] = {}
+        self._tools_cache: dict[tuple[str, ...], str] = {}
+        self._resources_cache: dict[str, str] = {}
         self._http_pool: dict[tuple[str, int, float | None], deque[http.client.HTTPConnection]] = {}
         self._http_pool_lock = RLock()
         self._lock = RLock()
@@ -541,10 +544,16 @@ class IdalibSupervisor:
             "Accept": "application/json, text/event-stream",
             "Connection": "keep-alive",
         }
+        is_tool_call = payload.get("method") == "tools/call"
         conn, reused = self._acquire_worker_conn(worker.host, worker.port, timeout)
         while True:
             keep_conn = False
             try:
+                if is_tool_call and not reused:
+                    try:
+                        conn.connect()
+                    except OSError as exc:
+                        raise _WorkerConnectError(str(exc)) from exc
                 conn.request("POST", path, body, headers)
                 response = conn.getresponse()
                 raw = response.read().decode("utf-8")
@@ -564,7 +573,8 @@ class IdalibSupervisor:
                     conn.close()
                 except Exception:
                     pass
-                if reused:
+                # A tool may already have changed the database when the response is lost.
+                if reused and not is_tool_call:
                     conn = http.client.HTTPConnection(worker.host, worker.port, timeout=timeout)
                     reused = False
                     continue
@@ -1365,41 +1375,49 @@ class IdalibSupervisor:
         cache_key = tuple(sorted(getattr(self.mcp._enabled_extensions, "data", set())))
         with self._lock:
             cached = self._tools_cache.get(cache_key)
-            if cached is not None:
-                return copy.deepcopy(cached)
+        if cached is not None:
+            return json.loads(cached)
         worker = self._schema_or_idle_worker()
         response = self._worker_rpc(worker, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         tools = response.get("result", {}).get("tools", [])
         filtered = [t for t in tools if t.get("name") not in IDB_MANAGEMENT_TOOLS]
         injected = [self._inject_database_arg(t) for t in filtered]
+        cached = json.dumps(injected, separators=(",", ":"))
         with self._lock:
-            self._tools_cache[cache_key] = injected
-        return copy.deepcopy(injected)
+            self._tools_cache[cache_key] = cached
+        return json.loads(cached)
 
     def _inject_database_arg(self, tool: dict) -> dict:
-        tool = copy.deepcopy(tool)
-        schema = tool.setdefault("inputSchema", {"type": "object", "properties": {}})
+        tool = dict(tool)
+        raw_schema = tool.get("inputSchema")
+        schema = dict(raw_schema) if isinstance(raw_schema, dict) else {}
         schema.setdefault("type", "object")
-        props = schema.setdefault("properties", {})
+        raw_props = schema.get("properties")
+        props = dict(raw_props) if isinstance(raw_props, dict) else {}
         props.setdefault(_DATABASE_ARG, _DATABASE_ARG_SCHEMA)
-        required = schema.setdefault("required", [])
+        schema["properties"] = props
+        raw_required = schema.get("required")
+        required = list(raw_required) if isinstance(raw_required, list) else []
         if _DATABASE_ARG not in required:
             required.append(_DATABASE_ARG)
+        schema["required"] = required
         schema["additionalProperties"] = False
+        tool["inputSchema"] = schema
         return tool
 
     def worker_resources(self, method: str) -> list[dict]:
         with self._lock:
             cached = self._resources_cache.get(method)
-            if cached is not None:
-                return copy.deepcopy(cached)
+        if cached is not None:
+            return json.loads(cached)
         worker = self._schema_or_idle_worker()
         response = self._worker_rpc(worker, {"jsonrpc": "2.0", "id": 1, "method": method})
         key = "resources" if method == "resources/list" else "resourceTemplates"
         items = response.get("result", {}).get(key, [])
+        cached = json.dumps(items, separators=(",", ":"))
         with self._lock:
-            self._resources_cache[method] = items
-        return copy.deepcopy(items)
+            self._resources_cache[method] = cached
+        return json.loads(cached)
 
 
 mcp = McpServer("ida-pro-mcp")
@@ -1522,7 +1540,7 @@ def _handle_tools_list(request_obj: dict[str, Any]) -> dict[str, Any]:
     return _jsonrpc_result(request_obj.get("id"), {"tools": worker_tools + local_tools})
 
 
-def _busy_tool_error(request_id: Any, database: str) -> dict[str, Any]:
+def _busy_timeout_error_response(request_id: Any, database: str) -> dict[str, Any]:
     return _jsonrpc_result(
         request_id,
         _call_tool_result(
@@ -1549,8 +1567,13 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
     if tool_name in IDB_MANAGEMENT_TOOLS:
         return _original_dispatch(request_obj)
 
-    arguments = copy.deepcopy(params.get("arguments") or {})
-    database = arguments.pop(_DATABASE_ARG, None)
+    raw_arguments = params.get("arguments")
+    if isinstance(raw_arguments, dict):
+        database = raw_arguments.get(_DATABASE_ARG)
+        arguments = {k: v for k, v in raw_arguments.items() if k != _DATABASE_ARG}
+    else:
+        database = None
+        arguments = {}
     if not isinstance(database, str) or not database:
         return _jsonrpc_result(
             request_id,
@@ -1558,26 +1581,26 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
         )
     try:
         session = sup.peek_session(database)
+        if session.backend == "worker" and sup._process_exited(session):
+            with sup._lock:
+                session.last_healthy_at = None
+            session = sup.resolve_session(database)
     except Exception as e:
         return _jsonrpc_result(request_id, _call_tool_result({"error": str(e)}, is_error=True))
 
-    if session.backend == "worker" and sup._process_exited(session):
-        with sup._lock:
-            session.last_healthy_at = None
-        try:
-            session = sup.resolve_session(database)
-        except Exception as e:
-            return _jsonrpc_result(request_id, _call_tool_result({"error": str(e)}, is_error=True))
+    forwarded_params = dict(params)
+    forwarded_params["arguments"] = arguments
+    forwarded = dict(request_obj)
+    forwarded["params"] = forwarded_params
 
-    forwarded = copy.deepcopy(request_obj)
-    forwarded.setdefault("params", {})["arguments"] = arguments
-    call_timeout = WORKER_CALL_TIMEOUT_SEC or None
+    timeout = WORKER_CALL_TIMEOUT_SEC or None
     try:
-        response = sup._worker_rpc(session, forwarded, timeout=call_timeout)
+        result = sup._worker_rpc(session, forwarded, timeout=timeout)
         with sup._lock:
             session.unresponsive_since = None
+            session.last_healthy_at = time.monotonic()
             session.last_accessed = datetime.now()
-        return response
+        return result
     except socket.timeout:
         with sup._lock:
             wedged = sup._record_health_state(session, "busy")
@@ -1590,35 +1613,35 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
                 return _jsonrpc_result(
                     request_id, _call_tool_result({"error": str(e)}, is_error=True)
                 )
-        return _busy_tool_error(request_id, database)
+        return _busy_timeout_error_response(request_id, database)
     except (ConnectionError, OSError, http.client.HTTPException) as transport_err:
         with sup._lock:
             session.last_healthy_at = None
         try:
-            recovered = sup.resolve_session(database)
+            replacement = sup.resolve_session(database)
         except Exception as e:
             return _jsonrpc_result(
                 request_id, _call_tool_result({"error": str(e)}, is_error=True)
             )
-        if recovered is session:
-            return _jsonrpc_result(
-                request_id,
-                _call_tool_result({"error": str(transport_err)}, is_error=True),
-            )
-        try:
-            response = sup._worker_rpc(recovered, forwarded, timeout=call_timeout)
-            with sup._lock:
-                recovered.unresponsive_since = None
-                recovered.last_accessed = datetime.now()
-            return response
-        except socket.timeout:
-            with sup._lock:
-                sup._record_health_state(recovered, "busy")
-            return _busy_tool_error(request_id, database)
-        except Exception as e:
-            return _jsonrpc_result(
-                request_id, _call_tool_result({"error": str(e)}, is_error=True)
-            )
+        if replacement is not session and isinstance(transport_err, _WorkerConnectError):
+            try:
+                result = sup._worker_rpc(replacement, forwarded, timeout=timeout)
+                with sup._lock:
+                    replacement.unresponsive_since = None
+                    replacement.last_healthy_at = time.monotonic()
+                    replacement.last_accessed = datetime.now()
+                return result
+            except socket.timeout:
+                with sup._lock:
+                    sup._record_health_state(replacement, "busy")
+                return _busy_timeout_error_response(request_id, database)
+            except Exception as retry_err:
+                return _jsonrpc_result(
+                    request_id, _call_tool_result({"error": str(retry_err)}, is_error=True)
+                )
+        return _jsonrpc_result(
+            request_id, _call_tool_result({"error": str(transport_err)}, is_error=True)
+        )
     except Exception as e:
         return _jsonrpc_result(request_id, _call_tool_result({"error": str(e)}, is_error=True))
 
