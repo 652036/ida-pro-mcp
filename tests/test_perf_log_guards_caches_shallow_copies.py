@@ -119,11 +119,9 @@ class OutputLimitSerializationReuseTests(unittest.TestCase):
     def test_under_limit_reuses_serialized_text_with_zero_dumps_and_falls_back_cleanly(self):
         rpc = load_ida_rpc_module()
         payload = {"items": [{"name": "f0", "addr": "0x1000"}], "count": 1}
-        response_with_text = {
-            "structuredContent": payload,
-            "content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"))}],
-            "isError": False,
-        }
+        rpc_mcp_mod = importlib.import_module(rpc.McpServer.__module__)
+        with patch.dict(os.environ, {"IDA_MCP_LEGACY_DUAL_PAYLOAD": "1"}):
+            response_with_text = rpc_mcp_mod.build_tool_call_envelope(payload)
 
         with patch.object(
             rpc.json, "dumps", side_effect=AssertionError("should reuse content[0].text")
@@ -437,6 +435,7 @@ class SupervisorShallowCopyTests(unittest.TestCase):
 
         sup._schema_or_idle_worker = lambda: fake_worker  # type: ignore[method-assign]
         sup._worker_rpc = fake_worker_rpc  # type: ignore[method-assign]
+        sup.sessions["db1"] = fake_worker
         sup.resolve_session = lambda db: fake_worker  # type: ignore[method-assign]
 
         old_sup = supmod.supervisor
