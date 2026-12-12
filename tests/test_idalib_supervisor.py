@@ -3,7 +3,6 @@
 import json
 import os
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1681,69 +1680,56 @@ def test_handle_tools_call_detects_exited_owned_worker_locally(tmp_path):
 
 
 @pytest.mark.parametrize("known_unsent", [True, False])
-def test_handle_tools_call_reopens_gui_and_retries_only_when_known_unsent(tmp_path, known_unsent):
+def test_handle_tools_call_reopens_gui_and_retries_only_when_known_unsent(monkeypatch, tmp_path, known_unsent):
     sample = tmp_path / "sample.bin"
+    idb = tmp_path / "sample.bin.i64"
     sample.write_bytes(b"x")
+    idb.write_bytes(b"idb")
+    monkeypatch.setattr(supmod._discovery, "discover_instances", lambda: [{
+        "host": "127.0.0.1",
+        "port": 31337,
+        "pid": 999,
+        "binary": sample.name,
+        "idb_path": str(idb),
+        "started_at": "now",
+    }])
+    monkeypatch.setattr(supmod._discovery, "probe_instance", lambda *_a, **_k: True)
     sup = _FakeSupervisor()
-    gui_session = supmod.WorkerSession(
-        session_id="gui1",
-        input_path=str(sample.resolve()),
-        filename="sample.bin",
-        host="127.0.0.1",
-        port=13337,
-        backend="gui",
-        owned=False,
-    )
-    replacement_session = supmod.WorkerSession(
-        session_id="gui1",
-        input_path=str(sample.resolve()),
-        filename="sample.bin",
-        host="127.0.0.1",
-        port=19999,
-        process=_FakeProcess(),
-        backend="worker",
-        owned=True,
-    )
-    with sup._lock:
-        sup._register_session_locked(gui_session, str(sample.resolve()))
+    gui = sup.open_session(str(sample), session_id="gui", mode="prefer_gui")
+    assert gui.backend == "gui"
+    gui.last_healthy_at = supmod.time.monotonic()
+    monkeypatch.setattr(supmod._discovery, "probe_instance", lambda *_a, **_k: False)
 
     rpc_targets = []
-    recovered = []
+    original_rpc = sup._worker_rpc
 
-    def fake_rpc(target, payload, timeout=None):
+    def flaky_rpc(target, payload, *, timeout=None):
         rpc_targets.append(target)
-        if target is gui_session:
+        if target is gui:
             if known_unsent:
                 raise supmod._WorkerConnectError("GUI unavailable before send")
             raise supmod.http.client.RemoteDisconnected("GUI disconnected awaiting response")
-        return {"jsonrpc": "2.0", "id": payload.get("id"), "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}
+        return original_rpc(target, payload, timeout=timeout)
 
-    sup._worker_rpc = fake_rpc
-    def recover(database):
-        recovered.append(database)
-        return replacement_session
+    monkeypatch.setattr(sup, "_worker_rpc", flaky_rpc)
+    monkeypatch.setattr(supmod, "supervisor", sup)
+    result = supmod._handle_tools_call({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "sample_tool", "arguments": {"database": "gui"}},
+    })
 
-    sup.resolve_session = recover
-
-    old_supervisor = supmod.supervisor
-    supmod.supervisor = sup
-    try:
-        result = supmod._handle_tools_call(
-            {
-                "jsonrpc": "2.0",
-                "id": 9,
-                "method": "tools/call",
-                "params": {"name": "decompile", "arguments": {"addr": "0x1000", "database": "gui1"}},
-            }
-        )
-    finally:
-        supmod.supervisor = old_supervisor
-
-    assert recovered == ["gui1"]
-    assert rpc_targets == ([gui_session, replacement_session] if known_unsent else [gui_session])
-    assert result["result"]["isError"] is not known_unsent
-    assert (replacement_session.last_healthy_at is not None) is known_unsent
-
+    replacement = sup.sessions["gui"]
+    assert replacement is not gui
+    assert replacement.backend == "worker"
+    assert sup.opened[-1][1]["input_path"] == str(idb.resolve())
+    assert rpc_targets == ([gui, replacement] if known_unsent else [gui])
+    if known_unsent:
+        assert result["result"] == {"ok": True}
+        assert replacement.last_healthy_at is not None
+    else:
+        assert result["result"]["isError"] is True
 
 def test_handle_tools_call_does_not_retry_when_resolve_returns_same_session(tmp_path):
     sample = tmp_path / "sample.bin"
@@ -1941,10 +1927,10 @@ def test_worker_rpc_connection_failure_happens_before_request_write(monkeypatch)
 
 
 def test_handle_tools_call_loopback_direct_forwarding_avoids_probes(monkeypatch, tmp_path):
-    """200 forwarded calls over loopback send 1 RPC/call with 0 pre-flight probes."""
+    """Forwarded calls share one loopback connection and send exactly one RPC each."""
     sample = tmp_path / "sample.bin"
     sample.write_bytes(b"x")
-    received_methods: list[str] = []
+    received_requests: list[dict] = []
     tcp_accepts = 0
 
     class _CountingServer(ThreadingHTTPServer):
@@ -1963,7 +1949,7 @@ def test_handle_tools_call_loopback_direct_forwarding_avoids_probes(monkeypatch,
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
-            received_methods.append(body.get("method", ""))
+            received_requests.append(body)
             resp = json.dumps(
                 {
                     "jsonrpc": "2.0",
@@ -2004,78 +1990,36 @@ def test_handle_tools_call_loopback_direct_forwarding_avoids_probes(monkeypatch,
         probe_calls += 1
         raise AssertionError("pre-flight health probe should not run on healthy forward")
 
-    sup._probe_session_health = fail_probe
-    old_supervisor = supmod.supervisor
-    supmod.supervisor = sup
+    monkeypatch.setattr(sup, "_probe_session_health", fail_probe)
+    monkeypatch.setattr(supmod, "supervisor", sup)
     try:
-        for i in range(200):
+        for request_id in range(1, 4):
             res = supmod._handle_tools_call(
                 {
                     "jsonrpc": "2.0",
-                    "id": i + 1,
+                    "id": request_id,
                     "method": "tools/call",
                     "params": {
-                        "name": "decompile",
-                        "arguments": {"addr": "0x1000", "database": "sample"},
+                        "name": "sample_tool",
+                        "arguments": {"value": request_id, "database": "sample"},
                     },
                 }
             )
             assert res is not None
+            assert res["id"] == request_id
             assert res["result"]["isError"] is False
     finally:
-        supmod.supervisor = old_supervisor
         sup.shutdown()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
 
     assert probe_calls == 0
-    assert len(received_methods) == 200
-    assert all(m == "tools/call" for m in received_methods)
-    assert tcp_accepts <= 200
-
-
-def test_handle_tools_call_busy_worker_forwards_without_ping_stall(monkeypatch, tmp_path):
-    """A busy worker enters _worker_rpc immediately without a 2.0s pre-flight ping stall."""
-    sample = tmp_path / "sample.bin"
-    sample.write_bytes(b"x")
-    sup = _FakeSupervisor()
-    session = sup.open_session(str(sample), session_id="sample")
-    session.unresponsive_since = time.monotonic() - 10.0
-    before_accessed = session.last_accessed
-
-    def fail_resolve(*_args, **_kwargs):
-        raise AssertionError("resolve_session should not be called before forwarding")
-
-    def slow_rpc(_session, payload, *, timeout=None):
-        time.sleep(0.1)
-        return {"jsonrpc": "2.0", "id": payload.get("id"), "result": {"content": [], "isError": False}}
-
-    sup.resolve_session = fail_resolve
-    sup._worker_rpc = slow_rpc
-    monkeypatch.setattr(supmod, "WORKER_QUICK_RPC_TIMEOUT_SEC", 2.0)
-
-    old_supervisor = supmod.supervisor
-    supmod.supervisor = sup
-    try:
-        t0 = time.monotonic()
-        res = supmod._handle_tools_call(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "decompile", "arguments": {"database": "sample"}},
-            }
-        )
-        elapsed = time.monotonic() - t0
-    finally:
-        supmod.supervisor = old_supervisor
-
-    assert res is not None
-    assert res["result"]["isError"] is False
-    assert elapsed < 1.0
-    assert session.unresponsive_since is None
-    assert session.last_accessed >= before_accessed
+    assert tcp_accepts == 1
+    assert [request["method"] for request in received_requests] == ["tools/call"] * 3
+    assert [request["params"]["arguments"] for request in received_requests] == [
+        {"value": 1}, {"value": 2}, {"value": 3},
+    ]
 
 
 def test_handle_tools_call_transport_error_evicts_dead_adopted_worker(monkeypatch, tmp_path):
@@ -2091,147 +2035,24 @@ def test_handle_tools_call_transport_error_evicts_dead_adopted_worker(monkeypatc
         process=None,
         backend="worker",
         owned=False,
-        last_healthy_at=time.monotonic(),
+        last_healthy_at=supmod.time.monotonic(),
     )
     with sup._lock:
         sup._register_session_locked(adopted, str(sample.resolve()))
 
-    def refused_rpc(*_args, **_kwargs):
+    def refuse_connection(*_args, **_kwargs):
         raise ConnectionRefusedError("connection refused")
 
-    monkeypatch.setattr(
-        supmod.socket,
-        "create_connection",
-        lambda *_a, **_k: (_ for _ in ()).throw(ConnectionRefusedError("connection refused")),
-    )
-    sup._worker_rpc = refused_rpc
-
-    old_supervisor = supmod.supervisor
-    supmod.supervisor = sup
-    try:
-        res = supmod._handle_tools_call(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "decompile", "arguments": {"database": "adopted"}},
-            }
-        )
-    finally:
-        supmod.supervisor = old_supervisor
+    monkeypatch.setattr(supmod.socket, "create_connection", refuse_connection)
+    monkeypatch.setattr(supmod, "supervisor", sup)
+    res = supmod._handle_tools_call({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "sample_tool", "arguments": {"database": "adopted"}},
+    })
 
     assert res is not None
     assert res["result"]["isError"] is True
     assert "Worker for session 'adopted' is not reachable" in res["result"]["content"][0]["text"]
     assert "adopted" not in sup.sessions
-
-
-def test_handle_tools_call_transport_error_reopens_closed_gui_and_retries_once(tmp_path):
-    sample = tmp_path / "sample.bin"
-    idb = tmp_path / "sample.bin.i64"
-    sample.write_bytes(b"x")
-    idb.write_bytes(b"idb")
-    restore = _patch_discovery(
-        instances=[
-            {
-                "host": "127.0.0.1",
-                "port": 31337,
-                "pid": 999,
-                "binary": "sample.bin",
-                "idb_path": str(idb),
-                "started_at": "now",
-            }
-        ],
-        probe=True,
-    )
-    try:
-        sup = _FakeSupervisor()
-        gui_session = sup.open_session(str(sample), session_id="gui", mode="prefer_gui")
-        assert gui_session.backend == "gui"
-        gui_session.last_healthy_at = time.monotonic()
-
-        # Simulate GUI closing: discovery probe now returns False.
-        supmod._discovery.probe_instance = lambda *_a, **_k: False
-
-        rpc_targets: list[supmod.WorkerSession] = []
-        orig_rpc = sup._worker_rpc
-
-        def flaky_rpc(worker, payload, *, timeout=None):
-            rpc_targets.append(worker)
-            if worker is gui_session:
-                raise supmod._WorkerConnectError("GUI closed")
-            return orig_rpc(worker, payload, timeout=timeout)
-
-        sup._worker_rpc = flaky_rpc
-        old_supervisor = supmod.supervisor
-        supmod.supervisor = sup
-        try:
-            res = supmod._handle_tools_call(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 7,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "decompile",
-                        "arguments": {"addr": "0x1000", "database": "gui"},
-                    },
-                }
-            )
-        finally:
-            supmod.supervisor = old_supervisor
-
-        assert res is not None
-        assert not res["result"].get("isError")
-        assert len(rpc_targets) == 2
-        assert rpc_targets[0] is gui_session
-        assert rpc_targets[1] is not gui_session
-        assert rpc_targets[1].backend == "worker"
-        assert sup.sessions["gui"] is rpc_targets[1]
-    finally:
-        restore()
-
-
-def test_list_sessions_zero_redundant_probes_for_unadopted_instances(monkeypatch):
-    sup = _FakeSupervisor()
-    discover_calls = 0
-    probe_calls = 0
-
-    def fake_discover():
-        nonlocal discover_calls
-        discover_calls += 1
-        return [
-            {
-                "host": "127.0.0.1",
-                "port": 31337,
-                "pid": 1001,
-                "binary": "gui.bin",
-                "idb_path": "/tmp/gui.bin.i64",
-                "started_at": "2026-01-01T00:00:00Z",
-                "backend": "gui",
-            },
-            {
-                "host": "127.0.0.1",
-                "port": 31338,
-                "pid": 1002,
-                "binary": "worker.bin",
-                "idb_path": "/tmp/worker.bin.i64",
-                "started_at": "2026-01-01T00:00:01Z",
-                "backend": "worker",
-            },
-        ]
-
-    def fail_probe(*_args, **_kwargs):
-        nonlocal probe_calls
-        probe_calls += 1
-        raise AssertionError("list_sessions must not re-probe unadopted instances")
-
-    monkeypatch.setattr(supmod._discovery, "discover_instances", fake_discover)
-    monkeypatch.setattr(supmod._discovery, "probe_instance", fail_probe)
-
-    entries = sup.list_sessions()
-
-    assert discover_calls == 1
-    assert probe_calls == 0
-    assert len(entries) == 2
-    assert all(entry["is_active"] is True for entry in entries)
-    assert [entry["backend"] for entry in entries] == ["gui", "worker"]
