@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import threading
@@ -805,6 +806,23 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                 ":focus-visible",
             ):
                 self.assertIn(expected_css, html_body)
+            def luminance(color):
+                rgb = [int(color[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+                linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+                return sum(channel * weight for channel, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+            palettes = re.findall(r"(?:^|\n)\s*:root\s*\{([^}]+)\}", html_body)
+            self.assertEqual(len(palettes), 2)
+            for palette in palettes:
+                tokens = dict(re.findall(r"--([\w-]+): #([0-9a-f]{6});", palette))
+                for foreground, background, minimum in (
+                    ("unsafe-text", "unsafe-bg", 4.5),
+                    ("unsafe-border", "unsafe-bg", 3.0),
+                    ("secondary-border", "secondary-bg", 3.0),
+                ):
+                    dark, light = sorted((luminance(tokens[foreground]), luminance(tokens[background])))
+                    self.assertGreaterEqual((light + 0.05) / (dark + 0.05), minimum)
+
             self.assertRegex(html_body, r"textarea::placeholder\s*\{\s*color: var\(--muted\);")
             self.assertRegex(
                 html_body,
@@ -2108,6 +2126,182 @@ class RedundantPassAndPaginationTests(unittest.TestCase):
             self.assertEqual(min_res["statistics"], expected_stats)
             self.assertNotIn("interesting_functions", min_res)
             self.assertNotIn("call_graph_summary", min_res)
+
+
+class SerializationAndCachingPerfTests(unittest.TestCase):
+    def test_jsonrpc_dispatch_skips_debug_json_dumps_at_info_level(self):
+        import logging
+        from unittest import mock
+
+        with _mocked_ida_env():
+            jsonrpc = importlib.import_module("ida_pro_mcp.ida_mcp.zeromcp.jsonrpc")
+            reg = jsonrpc.JsonRpcRegistry()
+            reg.method(lambda x: {"echo": x}, name="echo_method")
+
+            orig_level = jsonrpc.logger.level
+            try:
+                jsonrpc.logger.setLevel(logging.INFO)
+                with mock.patch.object(jsonrpc.json, "dumps", wraps=jsonrpc.json.dumps) as spy:
+                    resp = reg.dispatch({
+                        "jsonrpc": "2.0",
+                        "method": "echo_method",
+                        "params": {"x": "a" * 300},
+                        "id": 1,
+                    })
+                self.assertEqual(resp["result"], {"echo": "a" * 300})
+                self.assertEqual(spy.call_count, 0)
+
+                # At DEBUG level, identical truncated [MCP] >> and [MCP] << log lines are emitted
+                jsonrpc.logger.setLevel(logging.DEBUG)
+                with self.assertLogs(jsonrpc.logger, level="DEBUG") as cm:
+                    resp_dbg = reg.dispatch({
+                        "jsonrpc": "2.0",
+                        "method": "echo_method",
+                        "params": {"x": "b" * 300},
+                        "id": 2,
+                    })
+                self.assertEqual(resp_dbg["result"], {"echo": "b" * 300})
+                self.assertTrue(any("[MCP] >> echo_method(" in msg and msg.endswith("...)") for msg in cm.output))
+                self.assertTrue(any("[MCP] << echo_method (" in msg and msg.endswith("...") for msg in cm.output))
+            finally:
+                jsonrpc.logger.setLevel(orig_level)
+
+    def test_limit_output_response_reuses_serialized_text_and_preview(self):
+        import json
+        from unittest import mock
+
+        with _mocked_ida_env():
+            rpc = importlib.import_module("ida_pro_mcp.ida_mcp.rpc")
+
+            # Legacy dual-payload mode: under-limit response reuses content[0]["text"] (0 json.dumps)
+            small_data = {"items": [1, 2, 3]}
+            mcp = importlib.import_module("ida_pro_mcp.ida_mcp.zeromcp.mcp")
+            with mock.patch.dict(os.environ, {"IDA_MCP_LEGACY_DUAL_PAYLOAD": "1"}):
+                under_limit_resp = mcp.build_tool_call_envelope(small_data)
+                with mock.patch.object(rpc.json, "dumps", wraps=rpc.json.dumps) as spy:
+                    out = rpc._limit_output_response(under_limit_resp)
+                self.assertIs(out, under_limit_resp)
+                self.assertEqual(spy.call_count, 0)
+
+                # Fallback cleanly when content is missing
+                no_content_resp = {"structuredContent": small_data, "isError": False}
+                with mock.patch.object(rpc.json, "dumps", wraps=rpc.json.dumps) as spy:
+                    out_no_content = rpc._limit_output_response(no_content_resp)
+                self.assertIs(out_no_content, no_content_resp)
+                self.assertEqual(spy.call_count, 1)
+
+                # Over-limit response reuses serialized preview string instead of re-dumping preview
+                big_data = {"items": [{"k": "x" * 200} for _ in range(400)]}
+                over_limit_resp = mcp.build_tool_call_envelope(big_data)
+                with mock.patch.object(rpc.json, "dumps", wraps=rpc.json.dumps) as spy:
+                    limited = rpc._limit_output_response(over_limit_resp)
+                self.assertIn("_meta", limited)
+                self.assertTrue(limited["_meta"]["ida_mcp"]["output_truncated"])
+                self.assertLessEqual(
+                    len(json.dumps(limited["structuredContent"])),
+                    rpc.OUTPUT_LIMIT_PREVIEW_MAX_CHARS,
+                )
+                # Only 1 json.dumps call (inside _truncate_value_with_serialized fast-path),
+                # zero extra dumps for measuring big_data or re-serializing preview.
+                self.assertEqual(spy.call_count, 1)
+                self.assertEqual(
+                    json.loads(limited["content"][0]["text"]),
+                    limited["structuredContent"],
+                )
+
+    def test_legacy_limit_sizes_structured_result_not_an_unrelated_text_block(self):
+        import json
+        from unittest import mock
+
+        with _mocked_ida_env(), mock.patch.dict(os.environ, {"IDA_MCP_LEGACY_DUAL_PAYLOAD": "1"}):
+            rpc = importlib.import_module("ida_pro_mcp.ida_mcp.rpc")
+            mcp = importlib.import_module("ida_pro_mcp.ida_mcp.zeromcp.mcp")
+            with mock.patch.object(rpc, "OUTPUT_LIMIT_MAX_CHARS", 24):
+                # Lists use a result wrapper in structuredContent. Its bytes count toward the bound.
+                envelope = mcp.build_tool_call_envelope(["a" * 16])
+                plain_wire = json.loads(json.dumps(envelope))
+                self.assertEqual(set(plain_wire), {"content", "structuredContent", "isError"})
+                limited = rpc._limit_output_response(envelope)
+                self.assertTrue(limited["_meta"]["ida_mcp"]["output_truncated"])
+                self.assertEqual(
+                    limited["_meta"]["ida_mcp"]["total_chars"],
+                    len(json.dumps(envelope["structuredContent"], separators=(",", ":"))),
+                )
+
+                # An external envelope can carry a text summary unrelated to the structured value.
+                summarized = dict(envelope, content=[{"type": "text", "text": "short summary"}])
+                limited = rpc._limit_output_response(summarized)
+                self.assertTrue(limited["_meta"]["ida_mcp"]["output_truncated"])
+
+    def test_mcp_resource_regex_cache_and_invalidation(self):
+        import json
+        import re
+        from unittest import mock
+
+        with _mocked_ida_env():
+            mcp_mod = importlib.import_module("ida_pro_mcp.ida_mcp.zeromcp.mcp")
+            srv = mcp_mod.McpServer("regex-cache-test")
+
+            @srv.resource("ida://funcs/{addr}")
+            def read_func(addr: str) -> dict:
+                return {"addr": addr}
+
+            with mock.patch.object(mcp_mod.re, "compile", wraps=re.compile) as spy:
+                res1 = srv._mcp_resources_read("ida://funcs/0x401000")
+                res2 = srv._mcp_resources_read("ida://funcs/0x402000")
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(json.loads(res1["contents"][0]["text"]), {"addr": "0x401000"})
+            self.assertEqual(json.loads(res2["contents"][0]["text"]), {"addr": "0x402000"})
+
+            # Re-registering the URI invalidates the cached compiled regex
+            @srv.resource("ida://funcs/{addr}")
+            def read_func(addr: str) -> dict:  # noqa: F811
+                return {"addr_v2": addr}
+
+            self.assertNotIn("ida://funcs/{addr}", srv._resource_regex_cache)
+            res3 = srv._mcp_resources_read("ida://funcs/0x403000")
+            self.assertEqual(json.loads(res3["contents"][0]["text"]), {"addr_v2": "0x403000"})
+            self.assertIn("ida://funcs/{addr}", srv._resource_regex_cache)
+
+    def test_mcp_tool_schema_cache_and_dynamic_mutations(self):
+        from unittest import mock
+
+        with _mocked_ida_env():
+            mcp_mod = importlib.import_module("ida_pro_mcp.ida_mcp.zeromcp.mcp")
+            extensions = {"dbg": {"dbg_step"}}
+            srv = mcp_mod.McpServer("schema-cache-test", extensions=extensions)
+
+            @srv.tool
+            def alpha(x: int) -> dict:
+                """Alpha tool."""
+                return {"x": x}
+
+            @srv.tool
+            def dbg_step() -> dict:
+                """Step debugger."""
+                return {"ok": True}
+
+            with mock.patch.object(
+                srv, "_generate_tool_schema", wraps=srv._generate_tool_schema
+            ) as spy:
+                first = srv._mcp_tools_list()
+                second = srv._mcp_tools_list()
+            self.assertEqual([t["name"] for t in first["tools"]], ["alpha"])
+            self.assertEqual([t["name"] for t in second["tools"]], ["alpha"])
+            self.assertEqual(spy.call_count, 1)
+
+            # Enabling ?ext=dbg immediately exposes dbg_step
+            srv._enabled_extensions.data = {"dbg"}
+            try:
+                with_ext = srv._mcp_tools_list()
+                self.assertEqual([t["name"] for t in with_ext["tools"]], ["alpha", "dbg_step"])
+            finally:
+                srv._enabled_extensions.data = set()
+
+            # Direct dict mutation on tools.methods immediately reflects in tools/list
+            srv.tools.methods.pop("alpha")
+            after_remove = srv._mcp_tools_list()
+            self.assertEqual(after_remove["tools"], [])
 
 
 if __name__ == "__main__":

@@ -556,6 +556,7 @@ legend {
 .tool-option > span {
   flex: 1;
   min-width: 0;
+  overflow-wrap: break-word;
 }
 
 .unsafe-badge {
@@ -563,16 +564,16 @@ legend {
   align-items: center;
   gap: 0.25rem;
   padding: 0.05rem 0.4rem;
-  margin-right: 0.25rem;
-  font-size: 0.75rem;
+  margin-right: 0.35rem;
+  border-radius: 4px;
+  font-size: 0.78rem;
   font-weight: 600;
-  line-height: 1.4;
+  line-height: 1.3;
+  white-space: nowrap;
   color: var(--unsafe-text);
   background: var(--unsafe-bg);
   border: 1px solid var(--unsafe-border);
-  border-radius: 4px;
   vertical-align: baseline;
-  white-space: nowrap;
 }
 
 input[type="checkbox"],
@@ -703,9 +704,7 @@ input[type="submit"]:hover {
                 f'<input type="radio" id="{input_id}" name="cors_policy" '
                 f'value="{escaped_value}" aria-describedby="{desc_id}"{checked}>'
                 '<div class="cors-option-body">'
-                f'<label for="{input_id}">'
-                f'<span aria-hidden="true">{html.escape(icon)}</span> '
-                f"{html.escape(label)}</label>"
+                f'<label for="{input_id}"><span aria-hidden="true">{html.escape(icon)}</span> {html.escape(label)}</label>'
                 f'<p id="{desc_id}" class="option-desc">{html.escape(description)}</p>'
                 "</div>"
                 "</div>"
@@ -732,9 +731,7 @@ input[type="submit"]:hover {
                 (func.__doc__ or "No description").strip().splitlines()[0].strip()
             )
             unsafe_badge = (
-                '<span class="unsafe-badge">'
-                '<span aria-hidden="true">⚠️</span> Unsafe'
-                "</span> "
+                '<span class="unsafe-badge"><span aria-hidden="true">⚠️</span> Unsafe</span> '
                 if name in MCP_UNSAFE
                 else ""
             )
