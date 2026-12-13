@@ -9,18 +9,12 @@ from .rpc import ToolErrorResult, tool, unsafe
 from .sync import idasync, tool_timeout, IDAError
 from .utils import (
     parse_address,
-    get_function,
     get_prototype,
-    get_callees,
     get_callers,
     get_all_xrefs,
-    get_all_comments,
-    extract_function_strings,
-    extract_function_constants,
-    get_stack_frame_variables_internal,
     decompile_function_safe,
-    get_assembly_lines,
     normalize_list_input,
+    scan_function_body,
 )
 
 # Max decompile lines before truncation.
@@ -258,22 +252,30 @@ def _analyze_function_internal(
             if total_lines is not None:
                 result["decompile_truncated"] = total_lines
 
+        # Single-pass scan for assembly, strings, constants, callees, and comments.
+        body = scan_function_body(
+            ea,
+            func=func,
+            include_strings=True,
+            include_constants=True,
+            include_callees=True,
+            include_comments=True,
+            include_assembly=include_asm,
+        )
+
         # Assembly — opt-in only.
         if include_asm:
-            try:
-                result["assembly"] = get_assembly_lines(ea)
-            except Exception:
-                result["assembly"] = None
+            result["assembly"] = body["assembly"]
 
         # Strings — top 10 values only.
-        result["strings"] = _compact_strings(extract_function_strings(ea))
+        result["strings"] = _compact_strings(body["strings"])
         # Constants — top 10 non-trivial.
-        result["constants"] = _filter_constants(extract_function_constants(ea))
+        result["constants"] = _filter_constants(body["constants"])
         # Callees/callers — names only.
-        result["callees"] = _compact_callees(get_callees(hex(ea)))
+        result["callees"] = _compact_callees(body["callees"])
         result["callers"] = _compact_callees(get_callers(hex(ea)))
         result["xrefs"] = get_all_xrefs(ea)
-        result["comments"] = get_all_comments(ea)
+        result["comments"] = body["comments"]
         result["basic_blocks"] = _basic_block_info(ea)
 
     except Exception as exc:
@@ -318,7 +320,6 @@ def analyze_component(
     """Analyze related functions as a group: per-function summaries, internal call graph, shared data."""
 
     import idaapi
-    import idautils
 
     raw = normalize_list_input(addrs)
     if not raw:
@@ -348,14 +349,22 @@ def analyze_component(
             functions.append({"addr": hex(ea), "error": "No function"})
             continue
 
-        strings_raw = extract_function_strings(ea) or []
+        body = scan_function_body(
+            ea,
+            func=func,
+            include_strings=True,
+            include_callees=True,
+            include_globals=True,
+        )
+
+        strings_raw = body["strings"] or []
         top_strings = _compact_strings(strings_raw, limit=5)
         for s in strings_raw:
             sval = s.get("value") or s.get("string", "")
             if sval:
                 string_funcs[sval].add(fname)
 
-        callees_raw = get_callees(hex(ea)) or []
+        callees_raw = body["callees"] or []
         callee_list = _compact_callees(callees_raw)
         for callee in callees_raw:
             callee_ea = callee.get("addr")
@@ -371,15 +380,7 @@ def analyze_component(
                     "name": callee.get("name", ""),
                 })
 
-        globals_accessed: set[int] = set()
-        for head in idautils.Heads(func.start_ea, func.end_ea):
-            for xref in idautils.XrefsFrom(head, 0):
-                if xref.iscode:
-                    continue
-                ref_func = idaapi.get_func(xref.to)
-                if ref_func is None and idaapi.is_loaded(xref.to):
-                    globals_accessed.add(xref.to)
-        for g in globals_accessed:
+        for g in body["globals"]:
             global_refcount[g].append(fname)
 
         bb = _basic_block_info(ea)

@@ -7,13 +7,11 @@ import time
 from typing import Annotated, Any, NotRequired, TypedDict
 
 import ida_auto
-import ida_bytes
 import idaapi
 import ida_funcs
 import ida_hexrays
 import ida_kernwin
 import ida_lines
-import ida_search
 import ida_segment
 import idautils
 import ida_loader
@@ -35,12 +33,14 @@ from .utils import (
     NumberConversion,
     Page,
     ImportQuery,
+    compile_pattern_matcher,
     get_function,
     normalize_dict_list,
     normalize_list_input,
     parse_address,
     paginate,
     pattern_filter,
+    resolve_page_bounds,
 )
 
 
@@ -230,22 +230,70 @@ def _collect_imports() -> list[Import]:
     nimps = ida_nalt.get_import_module_qty()
 
     for i in range(nimps):
-        module_name = ida_nalt.get_import_module_name(i)
-        if not module_name:
-            module_name = "<unnamed>"
+        module_name = ida_nalt.get_import_module_name(i) or "<unnamed>"
 
-        def imp_cb(ea, symbol_name, ordinal, acc):
+        def imp_cb(ea, symbol_name, ordinal, _mod=module_name):
             if not symbol_name:
                 symbol_name = f"#{ordinal}"
-            acc += [Import(addr=hex(ea), imported_name=symbol_name, module=module_name)]
+            all_imports.append(
+                Import(addr=hex(ea), imported_name=symbol_name, module=_mod)
+            )
             return True
 
-        def imp_cb_w_context(ea, symbol_name, ordinal):
-            return imp_cb(ea, symbol_name, ordinal, all_imports)
-
-        ida_nalt.enum_import_names(i, imp_cb_w_context)
+        ida_nalt.enum_import_names(i, imp_cb)
 
     return all_imports
+
+
+def _paginate_imports(
+    offset: int,
+    count: int,
+    *,
+    name_filter: str = "",
+    module_filter: str = "",
+) -> Page[Import]:
+    """Stream imports and stop enumerating once offset + eff_count + 1 matches are seen."""
+    offset, eff_count = resolve_page_bounds(offset, count)
+    end_idx = offset + eff_count
+    name_matcher = compile_pattern_matcher(name_filter) if name_filter else None
+    module_matcher = compile_pattern_matcher(module_filter) if module_filter else None
+
+    page_data: list[Import] = []
+    matched = 0
+    has_more = False
+
+    nimps = ida_nalt.get_import_module_qty()
+    for i in range(nimps):
+        if has_more:
+            break
+        module_name = ida_nalt.get_import_module_name(i) or "<unnamed>"
+        if module_matcher is not None and not module_matcher(module_name):
+            continue
+
+        def imp_cb(ea, symbol_name, ordinal, _mod=module_name):
+            nonlocal matched, has_more
+            if not symbol_name:
+                symbol_name = f"#{ordinal}"
+            if name_matcher is not None and not name_matcher(symbol_name):
+                return True
+            if matched < offset:
+                matched += 1
+                return True
+            if matched < end_idx:
+                page_data.append(
+                    Import(addr=hex(ea), imported_name=symbol_name, module=_mod)
+                )
+                matched += 1
+                return True
+            has_more = True
+            return False
+
+        ida_nalt.enum_import_names(i, imp_cb)
+
+    return {
+        "data": page_data,
+        "next_offset": end_idx if has_more else None,
+    }
 
 
 def _segment_name_for_ea(ea: int) -> str | None:
@@ -264,7 +312,7 @@ def _primary_text_key(kind: str) -> str:
     return "name"
 
 
-def _collect_entities(kind: str) -> list[dict]:
+def _collect_entities(kind: str, *, enrich: bool = True) -> list[dict]:
     if kind == "functions":
         rows: list[dict] = []
         for ea in idautils.Functions():
@@ -272,17 +320,20 @@ def _collect_entities(kind: str) -> list[dict]:
             if not fn:
                 continue
             size_int = fn.end_ea - fn.start_ea
-            rows.append(
-                {
-                    "kind": "function",
-                    "addr": hex(fn.start_ea),
-                    "name": ida_funcs.get_func_name(fn.start_ea) or "<unnamed>",
-                    "size": hex(size_int),
-                    "size_int": size_int,
-                    "segment": _segment_name_for_ea(fn.start_ea),
-                    "has_type": bool(ida_nalt.get_tinfo(ida_typeinf.tinfo_t(), fn.start_ea)),
-                }
-            )
+            row: dict[str, Any] = {
+                "kind": "function",
+                "_ea": fn.start_ea,
+                "addr": hex(fn.start_ea),
+                "name": ida_funcs.get_func_name(fn.start_ea) or "<unnamed>",
+                "size": hex(size_int),
+                "size_int": size_int,
+            }
+            if enrich:
+                row["segment"] = _segment_name_for_ea(fn.start_ea)
+                row["has_type"] = bool(
+                    ida_nalt.get_tinfo(ida_typeinf.tinfo_t(), fn.start_ea)
+                )
+            rows.append(row)
         return rows
 
     if kind == "globals":
@@ -290,15 +341,16 @@ def _collect_entities(kind: str) -> list[dict]:
         for ea, name in idautils.Names():
             if idaapi.get_func(ea) or name is None:
                 continue
-            rows.append(
-                {
-                    "kind": "global",
-                    "addr": hex(ea),
-                    "name": name,
-                    "size": idc.get_item_size(ea),
-                    "segment": _segment_name_for_ea(ea),
-                }
-            )
+            row = {
+                "kind": "global",
+                "_ea": ea,
+                "addr": hex(ea),
+                "name": name,
+            }
+            if enrich:
+                row["size"] = idc.get_item_size(ea)
+                row["segment"] = _segment_name_for_ea(ea)
+            rows.append(row)
         return rows
 
     if kind == "imports":
@@ -307,6 +359,7 @@ def _collect_entities(kind: str) -> list[dict]:
             rows.append(
                 {
                     "kind": "import",
+                    "_ea": int(imp["addr"], 16),
                     "addr": imp["addr"],
                     "name": imp["imported_name"],
                     "module": imp["module"],
@@ -317,33 +370,35 @@ def _collect_entities(kind: str) -> list[dict]:
     if kind == "strings":
         rows = []
         for ea, text in _get_strings_cache():
-            rows.append(
-                {
-                    "kind": "string",
-                    "addr": hex(ea),
-                    "text": text,
-                    "length": len(text),
-                    "segment": _segment_name_for_ea(ea),
-                }
-            )
+            row = {
+                "kind": "string",
+                "_ea": ea,
+                "addr": hex(ea),
+                "text": text,
+                "length": len(text),
+            }
+            if enrich:
+                row["segment"] = _segment_name_for_ea(ea)
+            rows.append(row)
         return rows
 
     if kind == "names":
         rows = []
-        imports_by_ea = {int(imp["addr"], 16): imp for imp in _collect_imports()}
+        imports_by_ea = (
+            {int(imp["addr"], 16) for imp in _collect_imports()} if enrich else None
+        )
         for ea, name in idautils.Names():
-            is_function = bool(idaapi.get_func(ea))
-            is_import = ea in imports_by_ea
-            rows.append(
-                {
-                    "kind": "name",
-                    "addr": hex(ea),
-                    "name": name,
-                    "segment": _segment_name_for_ea(ea),
-                    "is_function": is_function,
-                    "is_import": is_import,
-                }
-            )
+            row = {
+                "kind": "name",
+                "_ea": ea,
+                "addr": hex(ea),
+                "name": name,
+            }
+            if enrich:
+                row["segment"] = _segment_name_for_ea(ea)
+                row["is_function"] = bool(idaapi.get_func(ea))
+                row["is_import"] = ea in imports_by_ea  # type: ignore[operator]
+            rows.append(row)
         return rows
 
     return []
@@ -587,6 +642,53 @@ def list_funcs(
 ) -> list[Page[Function]]:
     """List functions with optional filtering and offset/count pagination."""
     queries = normalize_dict_list(queries)
+
+    # Single-query streaming fast path: stop once offset + eff_count + 1 matches are seen.
+    if len(queries) == 1:
+        query = queries[0]
+        offset, eff_count = resolve_page_bounds(
+            query.get("offset", 0), query.get("count", 100)
+        )
+        end_idx = offset + eff_count
+        filter_pattern = query.get("filter", "")
+        page_data: list[Function] = []
+        matched = 0
+        has_more = False
+
+        if filter_pattern in ("", "*"):
+            for addr in idautils.Functions():
+                if matched < offset:
+                    matched += 1
+                    continue
+                if matched < end_idx:
+                    page_data.append(get_function(addr))
+                    matched += 1
+                    continue
+                has_more = True
+                break
+        else:
+            matcher = compile_pattern_matcher(filter_pattern)
+            for addr in idautils.Functions():
+                fn = get_function(addr)
+                if not matcher(str(fn.get("name") or "")):
+                    continue
+                if matched < offset:
+                    matched += 1
+                    continue
+                if matched < end_idx:
+                    page_data.append(fn)
+                    matched += 1
+                    continue
+                has_more = True
+                break
+
+        return [
+            {
+                "data": page_data,
+                "next_offset": end_idx if has_more else None,
+            }
+        ]
+
     remaining_unfiltered = sum(
         1 for q in queries if q.get("filter", "") in ("", "*")
     )
@@ -631,25 +733,18 @@ def list_funcs(
             remaining_unfiltered -= 1
             eas = func_eas if func_eas is not None else list(idautils.Functions())
             func_eas = eas if reuse_unfiltered and remaining_unfiltered > 0 else None
-            total = len(eas)
-            eff_count = total if count == 0 else count
-            next_offset = offset + eff_count
-            if next_offset >= total:
-                next_offset = None
+            page_eas = paginate(eas, offset, count)
             results.append(
                 {
-                    "data": [
-                        get_func_entry(addr)
-                        for addr in eas[offset : offset + eff_count]
-                    ],
-                    "next_offset": next_offset,
+                    "data": [get_func_entry(addr) for addr in page_eas["data"]],
+                    "next_offset": page_eas["next_offset"],
                 }
             )
             if remaining_unfiltered == 0 and func_cache is not None:
                 func_cache.clear()
             continue
 
-        # Single filtered query: one collection, no extra caches.
+        # Filtered query fallback
         filtered = pattern_filter(
             [get_function(addr) for addr in idautils.Functions()],
             filter_pattern,
@@ -701,6 +796,92 @@ def func_query(
             tinfo_cache[ea] = has_type
         return has_type
 
+    # Streaming fast path for single-query default ascending address order.
+    if len(queries) == 1:
+        query = queries[0]
+        sort_by = query.get("sort_by", "addr")
+        descending = bool(query.get("descending", False))
+        if sort_by not in ("addr", "name", "size"):
+            sort_by = "addr"
+        if sort_by == "addr" and not descending:
+            offset, eff_count = resolve_page_bounds(
+                query.get("offset", 0), query.get("count", 50)
+            )
+            end_idx = offset + eff_count
+            name_regex = query.get("name_regex", "")
+            compiled_regex = None
+            if name_regex:
+                try:
+                    compiled_regex = re.compile(name_regex)
+                except re.error:
+                    return [paginate([], offset, query.get("count", 50))]
+
+            min_size = query.get("min_size")
+            min_size_int = int(min_size) if min_size is not None else None
+            max_size = query.get("max_size")
+            max_size_int = int(max_size) if max_size is not None else None
+            name_filter = query.get("filter", "")
+            name_matcher = (
+                compile_pattern_matcher(name_filter) if name_filter else None
+            )
+            filter_has_type = "has_type" in query
+            require_type = bool(query.get("has_type")) if filter_has_type else False
+
+            page_data: list[FunctionQueryRow] = []
+            matched = 0
+            has_more = False
+
+            for addr in idautils.Functions():
+                fn = idaapi.get_func(addr)
+                if not fn:
+                    continue
+                ea = fn.start_ea
+                sz = fn.end_ea - ea
+                if min_size_int is not None and sz < min_size_int:
+                    continue
+                if max_size_int is not None and sz > max_size_int:
+                    continue
+                name: str | None = None
+                if name_matcher is not None or compiled_regex is not None:
+                    name = get_name(ea)
+                    if name_matcher is not None and not name_matcher(name):
+                        continue
+                    if compiled_regex is not None and not compiled_regex.search(name):
+                        continue
+                has_type_val: bool | None = None
+                if filter_has_type:
+                    has_type_val = get_has_type(ea)
+                    if has_type_val is not require_type:
+                        continue
+
+                if matched < offset:
+                    matched += 1
+                    continue
+                if matched < end_idx:
+                    page_data.append(
+                        {
+                            "addr": hex(ea),
+                            "name": name if name is not None else get_name(ea),
+                            "size": hex(sz),
+                            "has_type": (
+                                has_type_val
+                                if has_type_val is not None
+                                else get_has_type(ea)
+                            ),
+                        }
+                    )
+                    matched += 1
+                    continue
+                has_more = True
+                break
+
+            return [
+                {
+                    "data": page_data,
+                    "next_offset": end_idx if has_more else None,
+                }
+            ]
+
     results = []
     for query in queries:
         offset = query.get("offset", 0)
@@ -733,12 +914,10 @@ def func_query(
 
         name_filter = query.get("filter", "")
         if name_filter:
-            named_items = [
-                {"ea": ea, "size_int": sz, "name": get_name(ea)}
-                for ea, sz in candidates
+            name_matcher = compile_pattern_matcher(name_filter)
+            candidates = [
+                (ea, sz) for ea, sz in candidates if name_matcher(get_name(ea))
             ]
-            filtered_dicts = pattern_filter(named_items, name_filter, "name")
-            candidates = [(d["ea"], d["size_int"]) for d in filtered_dicts]
 
         if compiled_regex is not None:
             candidates = [
@@ -759,10 +938,8 @@ def func_query(
             candidates = sorted(
                 candidates, key=lambda item: item[1], reverse=descending
             )
-        else:
-            candidates = sorted(
-                candidates, key=lambda item: item[0], reverse=descending
-            )
+        elif descending:
+            candidates = list(reversed(candidates))
 
         page = paginate(candidates, offset, count)
         page["data"] = [
@@ -789,6 +966,46 @@ def list_globals(
 ) -> list[Page[Global]]:
     """List globals with optional filtering and offset/count pagination."""
     queries = normalize_dict_list(queries)
+
+    # Single-query streaming fast path: stop once offset + eff_count + 1 matches are seen.
+    if len(queries) == 1:
+        query = queries[0]
+        offset, eff_count = resolve_page_bounds(
+            query.get("offset", 0), query.get("count", 100)
+        )
+        end_idx = offset + eff_count
+        filter_pattern = query.get("filter", "")
+        matcher = (
+            None
+            if filter_pattern in ("", "*")
+            else compile_pattern_matcher(filter_pattern)
+        )
+
+        page_data: list[Global] = []
+        matched = 0
+        has_more = False
+        for addr, name in idautils.Names():
+            if name is None or idaapi.get_func(addr):
+                continue
+            if matcher is not None and not matcher(name):
+                continue
+            if matched < offset:
+                matched += 1
+                continue
+            if matched < end_idx:
+                page_data.append(Global(addr=hex(addr), name=name))
+                matched += 1
+                continue
+            has_more = True
+            break
+
+        return [
+            {
+                "data": page_data,
+                "next_offset": end_idx if has_more else None,
+            }
+        ]
+
     raw_globals: list[tuple[int, str]] | None = None
     all_globals: list[Global] | None = None
 
@@ -810,19 +1027,14 @@ def list_globals(
 
         # Treat empty/"*" filter as "all"
         if filter_pattern in ("", "*"):
-            items = get_raw_globals()
-            total = len(items)
-            eff_count = total if count == 0 else count
-            next_offset = offset + eff_count
-            if next_offset >= total:
-                next_offset = None
+            page_raw = paginate(get_raw_globals(), offset, count)
             results.append(
                 {
                     "data": [
                         Global(addr=hex(addr), name=name)
-                        for addr, name in items[offset : offset + eff_count]
+                        for addr, name in page_raw["data"]
                     ],
-                    "next_offset": next_offset,
+                    "next_offset": page_raw["next_offset"],
                 }
             )
             continue
@@ -849,31 +1061,18 @@ def entity_query(
     queries = normalize_dict_list(queries)
     results: list[dict] = []
     entity_cache: dict[str, list[dict]] = {}
-    func_rows_base: list[dict] | None = None
+    imports_ea_set: set[int] | None = None
     kind_remaining: dict[str, int] = {}
     for q in queries:
         k = str(q.get("kind", "functions") or "functions").lower()
         if k in {"functions", "globals", "imports", "strings", "names"}:
             kind_remaining[k] = kind_remaining.get(k, 0) + 1
 
-    def _collect_func_rows_base() -> list[dict]:
-        collected: list[dict] = []
-        for ea in idautils.Functions():
-            fn = idaapi.get_func(ea)
-            if not fn:
-                continue
-            size_int = fn.end_ea - fn.start_ea
-            collected.append(
-                {
-                    "kind": "function",
-                    "_ea": fn.start_ea,
-                    "addr": hex(fn.start_ea),
-                    "name": ida_funcs.get_func_name(fn.start_ea) or "<unnamed>",
-                    "size": hex(size_int),
-                    "size_int": size_int,
-                }
-            )
-        return collected
+    def _get_imports_ea_set() -> set[int]:
+        nonlocal imports_ea_set
+        if imports_ea_set is None:
+            imports_ea_set = {int(imp["addr"], 16) for imp in _collect_imports()}
+        return imports_ea_set
 
     for query in queries:
         kind = str(query.get("kind", "functions") or "functions").lower()
@@ -904,41 +1103,23 @@ def entity_query(
             else:
                 fields = [str(fields_raw)]
 
-        if kind == "functions":
-            if keep_cached:
-                if func_rows_base is None:
-                    func_rows_base = _collect_func_rows_base()
-                rows = list(func_rows_base)
-            elif func_rows_base is not None:
-                rows = func_rows_base
-                func_rows_base = None
-            else:
-                rows = _collect_func_rows_base()
-            need_seg_early = bool(segment_filter) or sort_by == "segment"
-            need_type_early = sort_by == "has_type"
-            if need_seg_early or need_type_early:
-                enriched_rows: list[dict] = []
-                for row in rows:
-                    if need_seg_early and "segment" not in row:
-                        row["segment"] = _segment_name_for_ea(row["_ea"])
-                    if need_type_early and "has_type" not in row:
-                        row["has_type"] = bool(
-                            ida_nalt.get_tinfo(ida_typeinf.tinfo_t(), row["_ea"])
-                        )
-                    enriched_rows.append(row)
-                rows = enriched_rows
+        if keep_cached:
+            if kind not in entity_cache:
+                entity_cache[kind] = _collect_entities(kind, enrich=False)
+            rows = list(entity_cache[kind])
         else:
-            if keep_cached:
-                if kind not in entity_cache:
-                    entity_cache[kind] = _collect_entities(kind)
-                rows = list(entity_cache[kind])
-            else:
-                cached_rows = entity_cache.pop(kind, None)
-                rows = (
-                    cached_rows
-                    if cached_rows is not None
-                    else _collect_entities(kind)
-                )
+            cached_rows = entity_cache.pop(kind, None)
+            rows = (
+                cached_rows
+                if cached_rows is not None
+                else _collect_entities(kind, enrich=False)
+            )
+
+        def _row_ea(row: dict) -> int:
+            ea = row.get("_ea")
+            if ea is not None:
+                return ea
+            return int(str(row.get("addr", "0x0")), 16)
 
         primary_key = _primary_text_key(kind)
         filter_pattern = str(query.get("filter", "") or "")
@@ -953,18 +1134,9 @@ def entity_query(
             except re.error:
                 rows = []
 
-        if segment_filter and kind in {"functions", "globals", "strings", "names"}:
-            rows = pattern_filter(rows, segment_filter, "segment")
-
         module_filter = str(query.get("module", "") or "")
         if module_filter and kind == "imports":
             rows = pattern_filter(rows, module_filter, "module")
-
-        def _row_ea(row: dict) -> int:
-            ea = row.get("_ea")
-            if ea is not None:
-                return ea
-            return int(str(row.get("addr", "0x0")), 16)
 
         min_addr = query.get("min_addr")
         if min_addr not in (None, ""):
@@ -982,9 +1154,49 @@ def entity_query(
             except Exception:
                 rows = []
 
+        # Enrich deferred fields before filtering/sorting ONLY when needed by segment filter or sort_by.
+        need_seg_early = (
+            kind in {"functions", "globals", "strings", "names"}
+            and (bool(segment_filter) or sort_by == "segment")
+        )
+        need_type_early = kind == "functions" and sort_by == "has_type"
+        need_global_size_early = kind == "globals" and sort_by == "size"
+        need_is_func_early = kind == "names" and sort_by == "is_function"
+        need_is_imp_early = kind == "names" and sort_by == "is_import"
+
+        if (
+            need_seg_early
+            or need_type_early
+            or need_global_size_early
+            or need_is_func_early
+            or need_is_imp_early
+        ):
+            imp_set = _get_imports_ea_set() if (need_is_imp_early and rows) else None
+            for row in rows:
+                ea_val = _row_ea(row)
+                if need_seg_early and "segment" not in row:
+                    row["segment"] = _segment_name_for_ea(ea_val)
+                if need_type_early and "has_type" not in row:
+                    row["has_type"] = bool(
+                        ida_nalt.get_tinfo(ida_typeinf.tinfo_t(), ea_val)
+                    )
+                if need_global_size_early and "size" not in row:
+                    row["size"] = idc.get_item_size(ea_val)
+                if need_is_func_early and "is_function" not in row:
+                    row["is_function"] = bool(idaapi.get_func(ea_val))
+                if need_is_imp_early and "is_import" not in row:
+                    row["is_import"] = ea_val in imp_set  # type: ignore[operator]
+
+        if segment_filter and kind in {"functions", "globals", "strings", "names"}:
+            rows = pattern_filter(rows, segment_filter, "segment")
+
         descending = bool(query.get("descending", False))
         if sort_by == "addr":
-            rows.sort(key=_row_ea, reverse=descending)
+            if kind == "functions":
+                if descending:
+                    rows.reverse()
+            else:
+                rows.sort(key=_row_ea, reverse=descending)
         elif sort_by in {"size", "length"}:
             rows.sort(
                 key=lambda row: (
@@ -1006,17 +1218,41 @@ def entity_query(
             normalized_fields = {str(f).strip() for f in fields if str(f).strip()}
             if normalized_fields:
                 keep_fields = normalized_fields
+
+        need_is_imp_page = (
+            kind == "names"
+            and bool(page["data"])
+            and (keep_fields is None or "is_import" in keep_fields)
+            and any("is_import" not in item for item in page["data"])
+        )
+        page_imp_set = _get_imports_ea_set() if need_is_imp_page else None
+
         data: list[dict] = []
         for item in page["data"]:
-            ea_val = item.get("_ea")
+            ea_val = _row_ea(item)
             out = {k: v for k, v in item.items() if k not in ("size_int", "_ea")}
-            if kind == "functions" and ea_val is not None:
+            if kind == "functions":
                 if (keep_fields is None or "segment" in keep_fields) and "segment" not in out:
                     out["segment"] = _segment_name_for_ea(ea_val)
                 if (keep_fields is None or "has_type" in keep_fields) and "has_type" not in out:
                     out["has_type"] = bool(
                         ida_nalt.get_tinfo(ida_typeinf.tinfo_t(), ea_val)
                     )
+            elif kind == "globals":
+                if (keep_fields is None or "size" in keep_fields) and "size" not in out:
+                    out["size"] = idc.get_item_size(ea_val)
+                if (keep_fields is None or "segment" in keep_fields) and "segment" not in out:
+                    out["segment"] = _segment_name_for_ea(ea_val)
+            elif kind == "strings":
+                if (keep_fields is None or "segment" in keep_fields) and "segment" not in out:
+                    out["segment"] = _segment_name_for_ea(ea_val)
+            elif kind == "names":
+                if (keep_fields is None or "segment" in keep_fields) and "segment" not in out:
+                    out["segment"] = _segment_name_for_ea(ea_val)
+                if (keep_fields is None or "is_function" in keep_fields) and "is_function" not in out:
+                    out["is_function"] = bool(idaapi.get_func(ea_val))
+                if (keep_fields is None or "is_import" in keep_fields) and "is_import" not in out:
+                    out["is_import"] = ea_val in page_imp_set  # type: ignore[operator]
             data.append(out)
 
         data = _apply_projection(data, fields)
@@ -1041,7 +1277,7 @@ def imports(
     count: Annotated[int, "Maximum rows (0 returns all imports)"] = 100,
 ) -> Page[Import]:
     """List imports with module names using offset/count pagination."""
-    return paginate(_collect_imports(), offset, count)
+    return _paginate_imports(offset, count)
 
 
 @tool
@@ -1054,6 +1290,17 @@ def imports_query(
 ) -> list[ImportsQueryPage]:
     """Query imports with richer filtering than imports(offset,count)."""
     queries = normalize_dict_list(queries)
+    if len(queries) == 1:
+        query = queries[0]
+        return [
+            _paginate_imports(
+                query.get("offset", 0),
+                query.get("count", 100),
+                name_filter=query.get("filter", ""),
+                module_filter=query.get("module", ""),
+            )
+        ]
+
     all_imports = _collect_imports()
     results = []
 
