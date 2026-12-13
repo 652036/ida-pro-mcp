@@ -819,6 +819,10 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                     ("unsafe-text", "unsafe-bg", 4.5),
                     ("unsafe-border", "unsafe-bg", 3.0),
                     ("secondary-border", "secondary-bg", 3.0),
+                    ("btn-bg", "bg", 3.0),
+                    ("btn-hover", "bg", 3.0),
+                    ("btn-text", "btn-bg", 4.5),
+                    ("btn-text", "btn-hover", 4.5),
                 ):
                     dark, light = sorted((luminance(tokens[foreground]), luminance(tokens[background])))
                     self.assertGreaterEqual((light + 0.05) / (dark + 0.05), minimum)
