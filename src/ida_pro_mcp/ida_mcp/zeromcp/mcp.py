@@ -42,6 +42,9 @@ class ToolErrorResult(dict):
 _STRUCTURED_CONTENT_MIN_PROTOCOL = "2025-06-18"
 _DEFAULT_HTTP_PROTOCOL = "2025-06-18"
 _DEFAULT_SSE_PROTOCOL = "2024-11-05"
+_SUPPORTED_PROTOCOL_VERSIONS = frozenset(
+    (_DEFAULT_SSE_PROTOCOL, "2025-03-26", _DEFAULT_HTTP_PROTOCOL)
+)
 _LEGACY_DUAL_PAYLOAD_ENV = "IDA_MCP_LEGACY_DUAL_PAYLOAD"
 RESOURCE_OUTPUT_LIMIT_MAX_CHARS = 50000
 
@@ -769,6 +772,15 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+        header_proto = (self.headers.get("Mcp-Protocol-Version") or "").strip() or None
+        if (
+            request_method != "initialize"
+            and header_proto is not None
+            and header_proto not in _SUPPORTED_PROTOCOL_VERSIONS
+        ):
+            self.send_error(400, "Unsupported MCP protocol version")
+            return
+
         # Parse extensions from query params and store in thread-local
         extensions = self._parse_extensions(self.path)
         setattr(self.mcp_server._enabled_extensions, "data", extensions)
@@ -781,13 +793,10 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             )
         )
 
-        header_proto = (self.headers.get("Mcp-Protocol-Version") or "").strip() or None
         try:
             if request_method != "initialize":
                 effective_proto = header_proto or sse_conn.protocol_version or _DEFAULT_SSE_PROTOCOL
                 setattr(self.mcp_server._protocol_version, "data", effective_proto)
-            elif header_proto is not None:
-                setattr(self.mcp_server._protocol_version, "data", header_proto)
             # Dispatch to MCP registry (pass parsed dict to avoid second json.loads)
             dispatch_input = parsed_request if parsed_request is not None else body
             response = self.mcp_server.registry.dispatch(dispatch_input)
@@ -823,6 +832,15 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
                     request_method = method
         except Exception:
             pass
+
+        header_proto = (self.headers.get("Mcp-Protocol-Version") or "").strip() or None
+        if (
+            request_method != "initialize"
+            and header_proto is not None
+            and header_proto not in _SUPPORTED_PROTOCOL_VERSIONS
+        ):
+            self.send_error(400, "Unsupported MCP protocol version")
+            return
 
         mcp_session_id = self.headers.get("Mcp-Session-Id")
         if request_method == "initialize":
@@ -861,7 +879,6 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
         )
 
         # Negotiate protocol version dynamically from request header or session state
-        header_proto = (self.headers.get("Mcp-Protocol-Version") or "").strip() or None
         session_proto = (
             self.mcp_server.get_http_session_protocol(mcp_session_id)
             if mcp_session_id
@@ -871,8 +888,6 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
         if request_method != "initialize":
             effective_proto = header_proto or session_proto or _DEFAULT_HTTP_PROTOCOL
             setattr(self.mcp_server._protocol_version, "data", effective_proto)
-        elif header_proto is not None:
-            setattr(self.mcp_server._protocol_version, "data", header_proto)
 
         try:
             dispatch_input = parsed_request if parsed_request is not None else body
@@ -893,7 +908,7 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             if mcp_session_id is not None:
                 self.send_header("Mcp-Session-Id", mcp_session_id)
-            if negotiated_proto is not None:
+            if negotiated_proto in _SUPPORTED_PROTOCOL_VERSIONS:
                 self.send_header("Mcp-Protocol-Version", negotiated_proto)
             self.send_cors_headers()
             self.end_headers()
@@ -1235,7 +1250,8 @@ class McpServer:
 
     def set_http_session_protocol(self, session_id: str, version: str) -> None:
         with self._http_sessions_lock:
-            self._http_session_protocols[session_id] = version
+            if session_id in self._http_sessions and version in _SUPPORTED_PROTOCOL_VERSIONS:
+                self._http_session_protocols[session_id] = version
 
     def get_http_session_protocol(self, session_id: str) -> str | None:
         with self._http_sessions_lock:
@@ -1269,7 +1285,10 @@ class McpServer:
 
     def _mcp_initialize(self, protocolVersion: str, capabilities: dict, clientInfo: dict, _meta: dict | None = None) -> dict:
         """MCP initialize method"""
-        negotiated = protocolVersion or getattr(self._protocol_version, "data", None) or _DEFAULT_HTTP_PROTOCOL
+        negotiated = (
+            protocolVersion if protocolVersion in _SUPPORTED_PROTOCOL_VERSIONS
+            else _DEFAULT_HTTP_PROTOCOL
+        )
         setattr(self._protocol_version, "data", negotiated)
         transport_sid = self.get_current_transport_session_id()
         if transport_sid == "stdio:default":

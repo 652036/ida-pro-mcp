@@ -2324,7 +2324,7 @@ class SerializationAndCachingPerfTests(unittest.TestCase):
 
 
 class StreamingPaginationAndFusedScanTests(unittest.TestCase):
-    def test_streaming_list_funcs_globals_imports_and_func_query(self):
+    def test_streaming_list_funcs_globals_imports_and_sorted_func_query(self):
         with _mocked_ida_env() as stubs:
             func_eas = [0x1000 + i * 0x10 for i in range(20)]
             func_yielded = 0
@@ -2440,16 +2440,14 @@ class StreamingPaginationAndFusedScanTests(unittest.TestCase):
             self.assertEqual(enum_modules_called, [1])
             self.assertEqual(enum_items_visited, 3)
 
-            # 5. single-query func_query ascending addr streams and stops early
-            func_yielded = 0
+            # A tail chunk can make IDA report an earlier function in a later segment.
+            stubs["idautils"].Functions = lambda: iter([*reversed(func_eas), func_eas[0]])
             fq = api_core.func_query.__wrapped__(
                 {"filter": "match_*", "min_size": 0x10, "offset": 1, "count": 2, "sort_by": "addr"}
             )[0]
-            self.assertEqual(len(fq["data"]), 2)
+            self.assertEqual([f["addr"] for f in fq["data"]], [hex(func_eas[0]), hex(func_eas[2])])
             self.assertEqual(fq["next_offset"], 3)
-            self.assertLess(func_yielded, len(func_eas))
 
-            # func_query descending addr reverses without sorting error
             fq_desc = api_core.func_query.__wrapped__(
                 {"offset": 0, "count": 2, "sort_by": "addr", "descending": True}
             )[0]

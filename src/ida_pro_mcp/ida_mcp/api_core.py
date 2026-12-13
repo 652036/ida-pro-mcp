@@ -796,92 +796,6 @@ def func_query(
             tinfo_cache[ea] = has_type
         return has_type
 
-    # Streaming fast path for single-query default ascending address order.
-    if len(queries) == 1:
-        query = queries[0]
-        sort_by = query.get("sort_by", "addr")
-        descending = bool(query.get("descending", False))
-        if sort_by not in ("addr", "name", "size"):
-            sort_by = "addr"
-        if sort_by == "addr" and not descending:
-            offset, eff_count = resolve_page_bounds(
-                query.get("offset", 0), query.get("count", 50)
-            )
-            end_idx = offset + eff_count
-            name_regex = query.get("name_regex", "")
-            compiled_regex = None
-            if name_regex:
-                try:
-                    compiled_regex = re.compile(name_regex)
-                except re.error:
-                    return [paginate([], offset, query.get("count", 50))]
-
-            min_size = query.get("min_size")
-            min_size_int = int(min_size) if min_size is not None else None
-            max_size = query.get("max_size")
-            max_size_int = int(max_size) if max_size is not None else None
-            name_filter = query.get("filter", "")
-            name_matcher = (
-                compile_pattern_matcher(name_filter) if name_filter else None
-            )
-            filter_has_type = "has_type" in query
-            require_type = bool(query.get("has_type")) if filter_has_type else False
-
-            page_data: list[FunctionQueryRow] = []
-            matched = 0
-            has_more = False
-
-            for addr in idautils.Functions():
-                fn = idaapi.get_func(addr)
-                if not fn:
-                    continue
-                ea = fn.start_ea
-                sz = fn.end_ea - ea
-                if min_size_int is not None and sz < min_size_int:
-                    continue
-                if max_size_int is not None and sz > max_size_int:
-                    continue
-                name: str | None = None
-                if name_matcher is not None or compiled_regex is not None:
-                    name = get_name(ea)
-                    if name_matcher is not None and not name_matcher(name):
-                        continue
-                    if compiled_regex is not None and not compiled_regex.search(name):
-                        continue
-                has_type_val: bool | None = None
-                if filter_has_type:
-                    has_type_val = get_has_type(ea)
-                    if has_type_val is not require_type:
-                        continue
-
-                if matched < offset:
-                    matched += 1
-                    continue
-                if matched < end_idx:
-                    page_data.append(
-                        {
-                            "addr": hex(ea),
-                            "name": name if name is not None else get_name(ea),
-                            "size": hex(sz),
-                            "has_type": (
-                                has_type_val
-                                if has_type_val is not None
-                                else get_has_type(ea)
-                            ),
-                        }
-                    )
-                    matched += 1
-                    continue
-                has_more = True
-                break
-
-            return [
-                {
-                    "data": page_data,
-                    "next_offset": end_idx if has_more else None,
-                }
-            ]
-
     results = []
     for query in queries:
         offset = query.get("offset", 0)
@@ -938,8 +852,10 @@ def func_query(
             candidates = sorted(
                 candidates, key=lambda item: item[1], reverse=descending
             )
-        elif descending:
-            candidates = list(reversed(candidates))
+        else:
+            # IDA may report a function's start again in a later segment
+            # when a tail chunk crosses segment boundaries. Sort before paging.
+            candidates = sorted(candidates, key=lambda item: item[0], reverse=descending)
 
         page = paginate(candidates, offset, count)
         page["data"] = [

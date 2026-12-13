@@ -596,6 +596,40 @@ class HttpNegotiationSseAndParsingTests(unittest.TestCase):
             )
             self.assertEqual(proto_hdr, "2025-06-18")
 
+    def test_http_unsupported_protocol_version_falls_back_only_at_initialize(self):
+        srv = McpServer("supported-protocols")
+        with McpHttpTestServer(srv) as harness:
+            status, headers, body = harness.post_jsonrpc(
+                "initialize",
+                params={
+                    "protocolVersion": "2099-12-31",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1.0"},
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(body["result"]["protocolVersion"], "2025-06-18")
+            headers = {key.lower(): value for key, value in headers.items()}
+            self.assertEqual(headers["mcp-protocol-version"], "2025-06-18")
+
+            status, rejected_headers, _ = harness.post_jsonrpc(
+                "ping",
+                extra_headers={
+                    "Mcp-Session-Id": headers["mcp-session-id"],
+                    "Mcp-Protocol-Version": "2099-12-31",
+                },
+            )
+            self.assertEqual(status, 400)
+            self.assertNotIn("mcp-protocol-version", {key.lower() for key in rejected_headers})
+
+    def test_initialize_cannot_store_protocol_metadata_for_evicted_session(self):
+        srv = McpServer("protocol-session-limit")
+        srv.http_session_max_count = 1
+        srv.register_http_session("first")
+        srv.register_http_session("second")
+        srv.set_http_session_protocol("first", "2025-06-18")
+        self.assertIsNone(srv.get_http_session_protocol("first"))
+
 
 class LiteralSchemaValidationAndDescriptionsTests(unittest.TestCase):
     def test_literal_schema_and_runtime_validation(self):
