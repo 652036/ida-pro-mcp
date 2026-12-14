@@ -832,6 +832,10 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                 html_body,
                 r'input\[type="submit"\]\s*\{[^}]*border:\s*1px solid transparent;',
             )
+            self.assertRegex(
+                html_body,
+                r"(?:^|\n)fieldset\s*\{[^}]*min-width:\s*0;",
+            )
 
             # Form contract preserved for POST /config
             forms = [attrs for tag, attrs in parser.tags if tag == "form"]

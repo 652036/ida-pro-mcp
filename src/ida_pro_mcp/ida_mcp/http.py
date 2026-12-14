@@ -489,6 +489,7 @@ fieldset {
   padding: 1rem 1.25rem;
   margin: 1.25rem 0 0;
   background: var(--surface);
+  min-width: 0;
 }
 
 legend {
