@@ -226,8 +226,10 @@ def _exceeds_json_char_limit(value: Any, limit: int) -> bool:
         elif isinstance(v, float):
             remaining -= 24
         elif isinstance(v, str):
-            # Worst-case JSON escaping (ensure_ascii=True) is 6 chars per char + 2 quotes
-            remaining -= len(v) * 6 + 2
+            # Worst-case JSON escaping (ensure_ascii=True):
+            # 6 chars per ASCII control char (\u0000), 12 chars per astral codepoint (\ud83d\ude00)
+            per_char = 6 if v.isascii() else 12
+            remaining -= len(v) * per_char + 2
         elif isinstance(v, list):
             remaining -= 2
             if remaining < 0:
@@ -243,7 +245,8 @@ def _exceeds_json_char_limit(value: Any, limit: int) -> bool:
             for k, val in v.items():
                 if not isinstance(k, str):
                     return True
-                remaining -= len(k) * 6 + 6  # quotes + ": " + ", "
+                per_char = 6 if k.isascii() else 12
+                remaining -= len(k) * per_char + 6  # quotes + ": " + ", "
                 if remaining < 0 or _consume(val):
                     return True
         else:
@@ -271,6 +274,7 @@ def _limit_text_only_response(response: dict) -> dict:
     combined_text = (
         response.serialized_structured
         if isinstance(response, _LegacyDualPayload)
+        and response.serialized_structured is not None
         else ("\n".join(text_blocks) if len(text_blocks) > 1 else text_blocks[0])
     )
     if len(combined_text) <= OUTPUT_LIMIT_MAX_CHARS:

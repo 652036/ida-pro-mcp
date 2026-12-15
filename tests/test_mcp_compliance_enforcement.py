@@ -150,6 +150,52 @@ class OutputLimitAndSerializationTests(unittest.TestCase):
         finally:
             jrpc_logger.setLevel(old_level)
 
+    def test_2025_06_18_non_legacy_astral_unicode_payload_is_truncated_and_cached(self):
+        rpc, srv = _make_truncated_server()
+
+        # Each astral codepoint (U+1F600) has len == 1 in Python str, but expands to
+        # 12 ASCII chars ("\ud83d\ude00") under json.dumps(..., ensure_ascii=True).
+        # 5000 emoji => ~60000 serialized chars (> 50000 limit), which a 6x bound would miss.
+        astral_payload = {"data": "\U0001f600" * 5000}
+        self.assertGreater(len(json.dumps(astral_payload)), rpc.OUTPUT_LIMIT_MAX_CHARS)
+        self.assertTrue(rpc._exceeds_json_char_limit(astral_payload, rpc.OUTPUT_LIMIT_MAX_CHARS))
+
+        @srv.tool
+        def big_emoji() -> dict:
+            """Return >50KB JSON via astral Unicode surrogate pairs."""
+            return astral_payload
+
+        with (
+            McpHttpTestServer(srv) as harness,
+            mock.patch.dict(os.environ, {"IDA_MCP_LEGACY_DUAL_PAYLOAD": "0"}),
+        ):
+            status, _, body = harness.post_jsonrpc(
+                "tools/call",
+                params={"name": "big_emoji", "arguments": {}},
+                extra_headers={"Mcp-Protocol-Version": "2025-06-18"},
+            )
+        self.assertEqual(status, 200)
+        result = body["result"]
+        assert_schema(result, CALL_TOOL_RESULT_SCHEMA)
+        self.assertIn("_meta", result)
+        meta = result["_meta"]["ida_mcp"]
+        self.assertTrue(meta["output_truncated"])
+        self.assertEqual(rpc.get_cached_output(meta["output_id"]), astral_payload)
+
+    def test_limit_text_only_response_handles_legacy_payload_with_none_serialized(self):
+        rpc = load_ida_rpc_module()
+        payload = rpc._LegacyDualPayload(
+            {"content": [{"type": "text", "text": "X" * 65000}], "isError": False},
+            None,
+        )
+        limited = rpc._limit_output_response(payload)
+        self.assertIn("_meta", limited)
+        self.assertTrue(limited["_meta"]["ida_mcp"]["output_truncated"])
+        self.assertEqual(
+            rpc.get_cached_output(limited["_meta"]["ida_mcp"]["output_id"]),
+            "X" * 65000,
+        )
+
 
 class ToolErrorResultComplianceTests(unittest.TestCase):
     def test_all_10_tools_emit_is_error_true_with_preserved_json_fields(self):

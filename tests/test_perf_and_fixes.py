@@ -2561,12 +2561,32 @@ class StreamingPaginationAndFusedScanTests(unittest.TestCase):
             self.assertEqual(func_calls, 1)
             self.assertEqual(import_calls, 1)
 
-            # 4. functions: descending addr reverses in place
+            # 4. functions: sort_by="addr" preserves address order even when
+            # idautils.Functions() yields out-of-order starts (tail chunks across segments)
+            stubs["idautils"].Functions = lambda: [0x1200, 0x1000, 0x1300, 0x1100]
+            res_f_asc = api_core.entity_query.__wrapped__(
+                {"kind": "functions", "sort_by": "addr", "descending": False, "count": 4, "fields": ["addr"]}
+            )[0]
+            self.assertEqual(
+                [r["addr"] for r in res_f_asc["data"]],
+                ["0x1000", "0x1100", "0x1200", "0x1300"],
+            )
             res_f_desc = api_core.entity_query.__wrapped__(
                 {"kind": "functions", "sort_by": "addr", "descending": True, "count": 2, "fields": ["addr"]}
             )[0]
             self.assertEqual([r["addr"] for r in res_f_desc["data"]], ["0x1300", "0x1200"])
             self.assertEqual(res_f_desc["total"], 4)
+
+            # 5. list_funcs/list_globals handle explicit filter=None gracefully
+            api_core.get_function = lambda ea, raise_error=True: {
+                "addr": hex(ea),
+                "name": f"fn_{ea:x}",
+                "size": "0x20",
+            }
+            lf_none = api_core.list_funcs.__wrapped__({"filter": None, "count": 2})[0]
+            self.assertEqual(len(lf_none["data"]), 2)
+            lg_none = api_core.list_globals.__wrapped__({"filter": None, "count": 2})[0]
+            self.assertEqual(len(lg_none["data"]), 2)
 
     def test_scan_function_body_single_pass_and_composite_wiring(self):
         with _mocked_ida_env() as stubs:

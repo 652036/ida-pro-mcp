@@ -650,7 +650,7 @@ def list_funcs(
             query.get("offset", 0), query.get("count", 100)
         )
         end_idx = offset + eff_count
-        filter_pattern = query.get("filter", "")
+        filter_pattern = query.get("filter") or ""
         page_data: list[Function] = []
         matched = 0
         has_more = False
@@ -890,7 +890,7 @@ def list_globals(
             query.get("offset", 0), query.get("count", 100)
         )
         end_idx = offset + eff_count
-        filter_pattern = query.get("filter", "")
+        filter_pattern = query.get("filter") or ""
         matcher = (
             None
             if filter_pattern in ("", "*")
@@ -1108,11 +1108,9 @@ def entity_query(
 
         descending = bool(query.get("descending", False))
         if sort_by == "addr":
-            if kind == "functions":
-                if descending:
-                    rows.reverse()
-            else:
-                rows.sort(key=_row_ea, reverse=descending)
+            # IDA may report a function's start out of order when a tail chunk
+            # crosses segment boundaries, and Timsort is already O(N) on sorted input.
+            rows.sort(key=_row_ea, reverse=descending)
         elif sort_by in {"size", "length"}:
             rows.sort(
                 key=lambda row: (
