@@ -5,7 +5,7 @@ import os
 import threading
 import time
 import traceback
-from typing import Annotated, Any, Callable, get_type_hints, get_origin, get_args, Union, TypedDict, TypeAlias, NotRequired, is_typeddict
+from typing import Annotated, Any, Callable, Literal, get_type_hints, get_origin, get_args, Union, TypedDict, TypeAlias, NotRequired, is_typeddict
 from types import UnionType
 
 JsonRpcId: TypeAlias = str | int | float | None
@@ -339,6 +339,15 @@ class JsonRpcRegistry:
             return self._validate_value(value, args[0], path)
         if origin is NotRequired and args:
             return self._validate_value(value, args[0], path)
+
+        # Handle Literal[v1, v2, ...] (before None check so Literal[None] works)
+        if origin is Literal:
+            if any(type(value) is type(allowed) and value == allowed for allowed in args):
+                return value
+            raise JsonRpcException(
+                -32602,
+                f"Invalid params: {path} must be one of {list(args)!r}, got {value!r}",
+            )
 
         # Handle None/null
         if value is None:

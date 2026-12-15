@@ -16,7 +16,7 @@ import ida_kernwin
 import ida_xref
 import ida_ua
 import ida_name
-from .rpc import OUTPUT_LIMIT_MAX_CHARS, tool
+from .rpc import OUTPUT_LIMIT_MAX_CHARS, ToolErrorResult, tool
 from .sync import idasync, tool_timeout, IDAError
 from .utils import (
     parse_address,
@@ -931,12 +931,12 @@ def decompile(
             start, include_addresses=include_addresses
         )
         if code is None:
-            return {
+            return ToolErrorResult({
                 "addr": addr,
                 "code": None,
                 "error": err or "Decompilation failed",
                 "cursor": {"done": True},
-            }
+            })
 
         page, line_count, total_lines, more = _paginate_decompile_code(
             code, offset, max_lines
@@ -960,12 +960,12 @@ def decompile(
                 pass
         return result
     except Exception as e:
-        return {
+        return ToolErrorResult({
             "addr": addr,
             "code": None,
             "error": str(e),
             "cursor": {"done": True},
-        }
+        })
 
 
 @tool
@@ -996,12 +996,12 @@ def disasm(
         # Get segment info
         seg = idaapi.getseg(start)
         if not seg:
-            return {
+            return ToolErrorResult({
                 "addr": addr,
                 "asm": None,
                 "error": "No segment found",
                 "cursor": {"done": True},
-            }
+            })
 
         segment_name = idaapi.get_segm_name(seg) if seg else "UNKNOWN"
 
@@ -1110,12 +1110,12 @@ def disasm(
             "cursor": ({"next": offset + max_instructions} if more else {"done": True}),
         }
     except Exception as e:
-        return {
+        return ToolErrorResult({
             "addr": addr,
             "asm": None,
             "error": str(e),
             "cursor": {"done": True},
-        }
+        })
 
 
 # ============================================================================

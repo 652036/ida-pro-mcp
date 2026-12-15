@@ -12,7 +12,7 @@ from typing import Annotated, NotRequired, TypedDict
 import idaapi
 import ida_funcs
 
-from .rpc import tool
+from .rpc import ToolErrorResult, tool
 from .sync import idasync
 from .utils import parse_address, normalize_list_input
 
@@ -278,13 +278,13 @@ def make_signature_for_range(
             "unique": is_unique,
         }
     except Exception as e:
-        return {
+        return ToolErrorResult({
             "query": f"{start}-{end}",
             "addr": None,
             "signature": None,
             "format": format,
             "error": str(e),
-        }
+        })
 
 
 @tool

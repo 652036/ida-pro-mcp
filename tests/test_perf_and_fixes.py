@@ -819,6 +819,10 @@ class RpcAndHttpCacheTests(unittest.TestCase):
                     ("unsafe-text", "unsafe-bg", 4.5),
                     ("unsafe-border", "unsafe-bg", 3.0),
                     ("secondary-border", "secondary-bg", 3.0),
+                    ("btn-bg", "bg", 3.0),
+                    ("btn-hover", "bg", 3.0),
+                    ("btn-text", "btn-bg", 4.5),
+                    ("btn-text", "btn-hover", 4.5),
                 ):
                     dark, light = sorted((luminance(tokens[foreground]), luminance(tokens[background])))
                     self.assertGreaterEqual((light + 0.05) / (dark + 0.05), minimum)
@@ -827,6 +831,10 @@ class RpcAndHttpCacheTests(unittest.TestCase):
             self.assertRegex(
                 html_body,
                 r'input\[type="submit"\]\s*\{[^}]*border:\s*1px solid transparent;',
+            )
+            self.assertRegex(
+                html_body,
+                r"(?:^|\n)fieldset\s*\{[^}]*min-width:\s*0;",
             )
 
             # Form contract preserved for POST /config
@@ -1552,8 +1560,7 @@ class QueryAnalysisAndCompositeTests(unittest.TestCase):
             self.assertEqual(len(proto["functions"]), 1)
             self.assertEqual(cmt_calls, 0)
 
-            # api_composite: _filter_constants + analyze_component single-pass caching
-            stubs["idautils"].Heads = lambda _s, _e: []
+            # api_composite: _filter_constants + analyze_component single-pass scan_function_body
             api_comp = importlib.import_module("ida_pro_mcp.ida_mcp.api_composite")
             filtered = api_comp._filter_constants(
                 [
@@ -1564,28 +1571,30 @@ class QueryAnalysisAndCompositeTests(unittest.TestCase):
             )
             self.assertEqual([c["value"] for c in filtered], ["0xdeadbeef"])
 
-            callee_calls = 0
-            string_calls = 0
+            scan_calls = 0
             api_comp._resolve_addr = lambda s: int(s, 0)
             api_comp.get_prototype = lambda _f: "void fn()"
             api_comp._basic_block_info = lambda _ea: {"count": 1, "cyclomatic_complexity": 1}
             api_comp.get_callers = lambda _s: []
 
-            def count_callees(_s):
-                nonlocal callee_calls
-                callee_calls += 1
-                return [{"addr": "0x1000", "name": "fn_1000", "type": "internal"}]
+            def count_scan(ea, **kwargs):
+                nonlocal scan_calls
+                scan_calls += 1
+                self.assertTrue(kwargs.get("include_strings"))
+                self.assertTrue(kwargs.get("include_callees"))
+                self.assertTrue(kwargs.get("include_globals"))
+                return {
+                    "strings": [{"addr": "0x5000", "length": 3, "string": "abc"}],
+                    "constants": [],
+                    "callees": [{"addr": "0x1000", "name": "fn_1000", "type": "internal"}],
+                    "comments": {},
+                    "assembly": None,
+                    "globals": set(),
+                }
 
-            def count_strings(_ea):
-                nonlocal string_calls
-                string_calls += 1
-                return [{"addr": "0x5000", "length": 3, "string": "abc"}]
-
-            api_comp.get_callees = count_callees
-            api_comp.extract_function_strings = count_strings
+            api_comp.scan_function_body = count_scan
             comp = api_comp.analyze_component.__wrapped__(["0x1000", "0x2000"])
-            self.assertEqual(callee_calls, 2)
-            self.assertEqual(string_calls, 2)
+            self.assertEqual(scan_calls, 2)
             self.assertEqual(comp["string_usage"], {"abc": ["fn_1000", "fn_2000"]})
 
 
@@ -2316,6 +2325,398 @@ class SerializationAndCachingPerfTests(unittest.TestCase):
             srv.tools.methods.pop("alpha")
             after_remove = srv._mcp_tools_list()
             self.assertEqual(after_remove["tools"], [])
+
+
+class StreamingPaginationAndFusedScanTests(unittest.TestCase):
+    def test_streaming_list_funcs_globals_imports_and_sorted_func_query(self):
+        with _mocked_ida_env() as stubs:
+            func_eas = [0x1000 + i * 0x10 for i in range(20)]
+            func_yielded = 0
+
+            def gen_functions():
+                nonlocal func_yielded
+                for ea in func_eas:
+                    func_yielded += 1
+                    yield ea
+
+            stubs["idautils"].Functions = gen_functions
+            stubs["idaapi"].get_func = lambda ea: (
+                types.SimpleNamespace(start_ea=ea, end_ea=ea + (0x20 if (ea // 0x10) % 2 == 0 else 0x8))
+                if ea in func_eas
+                else None
+            )
+            stubs["ida_funcs"].get_func_name = lambda ea: (
+                f"match_fn_{ea:x}" if (ea // 0x10) % 2 == 0 else f"other_fn_{ea:x}"
+            )
+            stubs["ida_nalt"].get_tinfo = lambda _tif, ea: ((ea // 0x10) % 4 == 0)
+
+            name_entries = [(0x3000 + i * 4, f"g_{i}") for i in range(20)]
+            name_yielded = 0
+
+            def gen_names():
+                nonlocal name_yielded
+                for pair in name_entries:
+                    name_yielded += 1
+                    yield pair
+
+            stubs["idautils"].Names = gen_names
+
+            # Imports: 3 modules, 10 imports each
+            modules = [
+                ("kernel32.dll", [(0x5000 + i, f"KFunc{i}", i) for i in range(10)]),
+                ("user32.dll", [(0x6000 + i, f"UFunc{i}", i) for i in range(10)]),
+                ("ntdll.dll", [(0x7000 + i, f"NtFunc{i}", i) for i in range(10)]),
+            ]
+            enum_modules_called: list[int] = []
+            enum_items_visited = 0
+
+            stubs["ida_nalt"].get_import_module_qty = lambda: len(modules)
+            stubs["ida_nalt"].get_import_module_name = lambda idx: modules[idx][0]
+
+            def fake_enum_imports(idx, cb):
+                nonlocal enum_items_visited
+                enum_modules_called.append(idx)
+                for ea, name, ordinal in modules[idx][1]:
+                    enum_items_visited += 1
+                    if not cb(ea, name, ordinal):
+                        break
+
+            stubs["ida_nalt"].enum_import_names = fake_enum_imports
+
+            api_core = importlib.import_module("ida_pro_mcp.ida_mcp.api_core")
+            api_core.get_function = lambda ea, raise_error=True: {
+                "addr": hex(ea),
+                "name": stubs["ida_funcs"].get_func_name(ea),
+                "size": "0x10",
+            }
+
+            # 1. list_funcs unfiltered streams and stops at offset + count + 1
+            func_yielded = 0
+            page = api_core.list_funcs.__wrapped__({"offset": 2, "count": 3})[0]
+            self.assertEqual([f["addr"] for f in page["data"]], [hex(ea) for ea in func_eas[2:5]])
+            self.assertEqual(page["next_offset"], 5)
+            self.assertEqual(func_yielded, 6)
+
+            # Negative offset clamps to 0; count <= 0 respects IDA_MCP_MAX_PAGE_SIZE
+            old_max = os.environ.get("IDA_MCP_MAX_PAGE_SIZE")
+            os.environ["IDA_MCP_MAX_PAGE_SIZE"] = "4"
+            try:
+                func_yielded = 0
+                page_clamped = api_core.list_funcs.__wrapped__({"offset": -5, "count": 0})[0]
+                self.assertEqual(len(page_clamped["data"]), 4)
+                self.assertEqual(page_clamped["next_offset"], 4)
+                self.assertEqual(func_yielded, 5)
+            finally:
+                if old_max is None:
+                    os.environ.pop("IDA_MCP_MAX_PAGE_SIZE", None)
+                else:
+                    os.environ["IDA_MCP_MAX_PAGE_SIZE"] = old_max
+
+            # list_funcs filtered stops early
+            func_yielded = 0
+            page_filt = api_core.list_funcs.__wrapped__({"filter": "match_*", "offset": 1, "count": 2})[0]
+            self.assertEqual(len(page_filt["data"]), 2)
+            self.assertEqual(page_filt["next_offset"], 3)
+            self.assertLess(func_yielded, len(func_eas))
+
+            # 2. list_globals streams and stops at offset + count + 1
+            name_yielded = 0
+            gpage = api_core.list_globals.__wrapped__({"offset": 1, "count": 3})[0]
+            self.assertEqual([g["name"] for g in gpage["data"]], ["g_1", "g_2", "g_3"])
+            self.assertEqual(gpage["next_offset"], 4)
+            self.assertEqual(name_yielded, 5)
+
+            # 3. imports stops enum_import_names via False return
+            enum_modules_called.clear()
+            enum_items_visited = 0
+            ipage = api_core.imports.__wrapped__(offset=1, count=3)
+            self.assertEqual([x["imported_name"] for x in ipage["data"]], ["KFunc1", "KFunc2", "KFunc3"])
+            self.assertEqual(ipage["next_offset"], 4)
+            self.assertEqual(enum_modules_called, [0])
+            self.assertEqual(enum_items_visited, 5)
+
+            # 4. single-query imports_query skips non-matching modules completely
+            enum_modules_called.clear()
+            enum_items_visited = 0
+            iq = api_core.imports_query.__wrapped__({"module": "user32*", "offset": 0, "count": 2})[0]
+            self.assertEqual([x["imported_name"] for x in iq["data"]], ["UFunc0", "UFunc1"])
+            self.assertEqual(iq["next_offset"], 2)
+            self.assertEqual(enum_modules_called, [1])
+            self.assertEqual(enum_items_visited, 3)
+
+            # A tail chunk can make IDA report an earlier function in a later segment.
+            stubs["idautils"].Functions = lambda: iter([*reversed(func_eas), func_eas[0]])
+            fq = api_core.func_query.__wrapped__(
+                {"filter": "match_*", "min_size": 0x10, "offset": 1, "count": 2, "sort_by": "addr"}
+            )[0]
+            self.assertEqual([f["addr"] for f in fq["data"]], [hex(func_eas[0]), hex(func_eas[2])])
+            self.assertEqual(fq["next_offset"], 3)
+
+            fq_desc = api_core.func_query.__wrapped__(
+                {"offset": 0, "count": 2, "sort_by": "addr", "descending": True}
+            )[0]
+            self.assertEqual([f["addr"] for f in fq_desc["data"]], [hex(func_eas[-1]), hex(func_eas[-2])])
+
+    def test_entity_query_deferred_enrichment_and_projection(self):
+        with _mocked_ida_env() as stubs:
+            func_eas = [0x1000, 0x1100, 0x1200, 0x1300]
+            all_names = [(0x1000, "fn_1000"), (0x3000, "g_0"), (0x3010, "g_1"), (0x3020, "g_2"), (0x5000, "imp_a")]
+
+            seg_calls = 0
+            size_calls = 0
+            func_calls = 0
+            import_calls = 0
+
+            stubs["idautils"].Functions = lambda: list(func_eas)
+            stubs["idautils"].Names = lambda: list(all_names)
+
+            def fake_get_func(ea):
+                nonlocal func_calls
+                func_calls += 1
+                if ea in func_eas:
+                    return types.SimpleNamespace(start_ea=ea, end_ea=ea + 0x20)
+                return None
+
+            def fake_getseg(ea):
+                nonlocal seg_calls
+                seg_calls += 1
+                return types.SimpleNamespace(name=".text" if ea < 0x2000 else ".data")
+
+            def fake_get_item_size(ea):
+                nonlocal size_calls
+                size_calls += 1
+                return (ea - 0x3000) + 4
+
+            stubs["idaapi"].get_func = fake_get_func
+            stubs["idaapi"].getseg = fake_getseg
+            stubs["idaapi"].get_segm_name = lambda seg: seg.name
+            stubs["ida_funcs"].get_func_name = lambda ea: f"fn_{ea:x}"
+            stubs["ida_nalt"].get_tinfo = lambda _tif, _ea: False
+            stubs["idc"].get_item_size = fake_get_item_size
+
+            def fake_get_import_qty():
+                nonlocal import_calls
+                import_calls += 1
+                return 1
+
+            stubs["ida_nalt"].get_import_module_qty = fake_get_import_qty
+            stubs["ida_nalt"].get_import_module_name = lambda _i: "kernel32.dll"
+            stubs["ida_nalt"].enum_import_names = lambda _i, cb: cb(0x5000, "imp_a", 1)
+
+            api_core = importlib.import_module("ida_pro_mcp.ida_mcp.api_core")
+            api_core._strings_cache = [(0x4000, "s0"), (0x4010, "s1"), (0x4020, "s2")]
+
+            # 1. globals: size & segment deferred to paginated slice only (1 item out of 4)
+            seg_calls = size_calls = 0
+            res_g = api_core.entity_query.__wrapped__({"kind": "globals", "offset": 1, "count": 1})[0]
+            self.assertEqual(res_g["total"], 4)
+            self.assertEqual(len(res_g["data"]), 1)
+            self.assertEqual(res_g["data"][0]["addr"], "0x3010")
+            self.assertEqual(seg_calls, 1)
+            self.assertEqual(size_calls, 1)
+
+            # globals with fields=["addr", "name"] skips size & segment completely
+            seg_calls = size_calls = 0
+            res_g_proj = api_core.entity_query.__wrapped__(
+                {"kind": "globals", "offset": 0, "count": 2, "fields": ["addr", "name"]}
+            )[0]
+            self.assertEqual(res_g_proj["total"], 4)
+            self.assertEqual(seg_calls, 0)
+            self.assertEqual(size_calls, 0)
+
+            # globals sorted by size enriches early and sorts accurately
+            seg_calls = size_calls = 0
+            res_g_sort = api_core.entity_query.__wrapped__(
+                {"kind": "globals", "sort_by": "size", "descending": True, "count": 1}
+            )[0]
+            self.assertEqual(res_g_sort["data"][0]["addr"], "0x5000")
+            self.assertEqual(size_calls, 4)
+            self.assertEqual(seg_calls, 1)
+
+            # 2. strings: segment deferred and skipped when projected out
+            seg_calls = 0
+            res_s_proj = api_core.entity_query.__wrapped__(
+                {"kind": "strings", "offset": 0, "count": 1, "fields": ["addr", "text"]}
+            )[0]
+            self.assertEqual(res_s_proj["total"], 3)
+            self.assertEqual(seg_calls, 0)
+
+            # 3. names: get_func, segment, and _collect_imports all skipped when projected out
+            seg_calls = func_calls = import_calls = 0
+            res_n_proj = api_core.entity_query.__wrapped__(
+                {"kind": "names", "offset": 0, "count": 2, "fields": ["addr", "name"]}
+            )[0]
+            self.assertEqual(res_n_proj["total"], 5)
+            self.assertEqual(seg_calls, 0)
+            self.assertEqual(func_calls, 0)
+            self.assertEqual(import_calls, 0)
+
+            # names full fields: enriches ONLY the 1 returned row
+            seg_calls = func_calls = import_calls = 0
+            res_n_page = api_core.entity_query.__wrapped__({"kind": "names", "offset": 4, "count": 1})[0]
+            self.assertEqual(res_n_page["total"], 5)
+            self.assertEqual(res_n_page["data"][0]["is_import"], True)
+            self.assertEqual(res_n_page["data"][0]["is_function"], False)
+            self.assertEqual(seg_calls, 1)
+            self.assertEqual(func_calls, 1)
+            self.assertEqual(import_calls, 1)
+
+            # 4. functions: sort_by="addr" preserves address order even when
+            # idautils.Functions() yields out-of-order starts (tail chunks across segments)
+            stubs["idautils"].Functions = lambda: [0x1200, 0x1000, 0x1300, 0x1100]
+            res_f_asc = api_core.entity_query.__wrapped__(
+                {"kind": "functions", "sort_by": "addr", "descending": False, "count": 4, "fields": ["addr"]}
+            )[0]
+            self.assertEqual(
+                [r["addr"] for r in res_f_asc["data"]],
+                ["0x1000", "0x1100", "0x1200", "0x1300"],
+            )
+            res_f_desc = api_core.entity_query.__wrapped__(
+                {"kind": "functions", "sort_by": "addr", "descending": True, "count": 2, "fields": ["addr"]}
+            )[0]
+            self.assertEqual([r["addr"] for r in res_f_desc["data"]], ["0x1300", "0x1200"])
+            self.assertEqual(res_f_desc["total"], 4)
+
+            # 5. list_funcs/list_globals handle explicit filter=None gracefully
+            api_core.get_function = lambda ea, raise_error=True: {
+                "addr": hex(ea),
+                "name": f"fn_{ea:x}",
+                "size": "0x20",
+            }
+            lf_none = api_core.list_funcs.__wrapped__({"filter": None, "count": 2})[0]
+            self.assertEqual(len(lf_none["data"]), 2)
+            lg_none = api_core.list_globals.__wrapped__({"filter": None, "count": 2})[0]
+            self.assertEqual(len(lg_none["data"]), 2)
+
+    def test_scan_function_body_single_pass_and_composite_wiring(self):
+        with _mocked_ida_env() as stubs:
+            func_items_calls = 0
+            decode_calls = 0
+            xref_calls = 0
+            get_func_target_calls = 0
+            is_loaded_calls = 0
+
+            items_map = {
+                0x1000: [0x1000, 0x1004, 0x1008],
+                0x2000: [0x2000, 0x2004],
+            }
+
+            def fake_func_items(start_ea):
+                nonlocal func_items_calls
+                func_items_calls += 1
+                return list(items_map[start_ea])
+
+            def fake_decode_insn(insn, ea):
+                nonlocal decode_calls
+                decode_calls += 1
+                if ea in (0x1000, 0x1004):
+                    insn.itype = stubs["idaapi"].NN_call
+                    insn.ops = [types.SimpleNamespace(type=stubs["idaapi"].o_imm, value=0xDEAD1234)]
+                    return 5
+                if ea == 0x2000:
+                    insn.itype = stubs["idaapi"].NN_call
+                    insn.ops = []
+                    return 5
+                insn.itype = 0
+                insn.ops = [types.SimpleNamespace(type=stubs["idaapi"].o_imm, value=0xCAFEBABE)]
+                return 4
+
+            def fake_xrefs_from(ea, _flags=0):
+                nonlocal xref_calls
+                xref_calls += 1
+                if ea in (0x1000, 0x1004):
+                    # Both instructions reference the SAME string 0x6000 and SAME global 0x7000
+                    return [
+                        types.SimpleNamespace(to=0x6000, iscode=False),
+                        types.SimpleNamespace(to=0x7000, iscode=False),
+                    ]
+                if ea == 0x2000:
+                    return [
+                        types.SimpleNamespace(to=0x6000, iscode=False),
+                        types.SimpleNamespace(to=0x7000, iscode=False),
+                    ]
+                return []
+
+            def fake_get_func(ea):
+                nonlocal get_func_target_calls
+                if ea in (0x1000, 0x2000):
+                    return types.SimpleNamespace(start_ea=ea, end_ea=ea + 0x10)
+                get_func_target_calls += 1
+                return None
+
+            def fake_is_loaded(ea):
+                nonlocal is_loaded_calls
+                is_loaded_calls += 1
+                return ea in (0x6000, 0x7000)
+
+            stubs["idautils"].FuncItems = fake_func_items
+            stubs["idautils"].XrefsFrom = fake_xrefs_from
+            stubs["idautils"].XrefsTo = lambda _ea, _f=0: []
+            stubs["idautils"].CodeRefsTo = lambda _ea, _f=0: []
+            stubs["idaapi"].decode_insn = fake_decode_insn
+            stubs["idaapi"].get_func = fake_get_func
+            stubs["idaapi"].get_func_name = lambda ea: f"fn_{ea:x}"
+            stubs["idaapi"].get_name = lambda ea: f"g_{ea:x}"
+            stubs["idaapi"].is_loaded = fake_is_loaded
+            stubs["idaapi"].get_cmt = lambda ea, rep: "reg" if (ea == 0x1008 and not rep) else None
+            stubs["idaapi"].getseg = lambda _ea: types.SimpleNamespace(name=".text")
+            stubs["idaapi"].get_segm_name = lambda seg: seg.name
+            stubs["idaapi"].FlowChart = lambda _f: []
+            stubs["ida_funcs"].get_func_name = lambda ea: f"fn_{ea:x}"
+            stubs["ida_nalt"].get_str_type = lambda ea: stubs["ida_nalt"].STRTYPE_C if ea == 0x6000 else -1
+            stubs["idc"].get_strlit_contents = lambda ea: b"hello" if ea == 0x6000 else None
+            stubs["idc"].get_operand_type = lambda ea, n: (
+                stubs["idaapi"].o_near if (n == 0 and ea in (0x1000, 0x1004, 0x2000)) else stubs["idaapi"].o_void
+            )
+            stubs["idc"].get_operand_value = lambda ea, _n: 0x2000 if ea in (0x1000, 0x1004) else 0x1000
+            stubs["idc"].get_name = lambda ea: f"fn_{ea:x}"
+            stubs["idc"].print_insn_mnem = lambda ea: "call" if ea in (0x1000, 0x1004, 0x2000) else "mov"
+            stubs["idc"].print_operand = lambda _ea, _n: "target"
+
+            utils = importlib.import_module("ida_pro_mcp.ida_mcp.utils")
+            api_comp = importlib.import_module("ida_pro_mcp.ida_mcp.api_composite")
+            api_comp.decompile_function_safe = lambda _ea: ("int fn() { return 0; }", None)
+            api_comp.get_prototype = lambda _f: "int fn(void)"
+
+            # 1. Direct scan_function_body: 1 FuncItems walk, 1 decode per insn, 1 XrefsFrom per insn, deduplicated targets
+            res = utils.scan_function_body(
+                0x1000,
+                include_strings=True,
+                include_constants=True,
+                include_callees=True,
+                include_comments=True,
+                include_assembly=True,
+                include_globals=True,
+            )
+            self.assertEqual(func_items_calls, 1)
+            self.assertEqual(decode_calls, 3)
+            self.assertEqual(xref_calls, 3)
+            # Duplicate targets 0x6000 & 0x7000 only probed once each for globals
+            self.assertEqual(is_loaded_calls, 2)
+            self.assertEqual(len(res["callees"]), 1)
+            self.assertEqual(res["callees"][0]["addr"], "0x2000")
+            self.assertEqual(len(res["constants"]), 3)
+            self.assertEqual(res["comments"], {"0x1008": {"regular": "reg"}})
+            self.assertIn("fn_1000 (.text @ 0x1000):", res["assembly"])
+            self.assertEqual(res["globals"], {0x6000, 0x7000})
+
+            # 2. _analyze_function_internal walks FuncItems exactly ONCE even with include_asm=True
+            func_items_calls = 0
+            decode_calls = 0
+            af = api_comp._analyze_function_internal(0x1000, include_asm=True)
+            self.assertEqual(func_items_calls, 1)
+            self.assertEqual(decode_calls, 3)
+            self.assertEqual(af["strings"], ["hello"])
+            self.assertEqual(af["callees"], ["fn_2000"])
+            self.assertEqual(af["comments"], {"0x1008": {"regular": "reg"}})
+            self.assertIsNotNone(af["assembly"])
+
+            # 3. analyze_component walks FuncItems exactly ONCE per function
+            func_items_calls = 0
+            comp = api_comp.analyze_component.__wrapped__(["0x1000", "0x2000"])
+            self.assertEqual(func_items_calls, 2)
+            self.assertEqual(comp["string_usage"], {"hello": ["fn_1000", "fn_2000"]})
+            self.assertTrue(any(g["addr"] == "0x7000" for g in comp["shared_globals"]))
 
 
 if __name__ == "__main__":

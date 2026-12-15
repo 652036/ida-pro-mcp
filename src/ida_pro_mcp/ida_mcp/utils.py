@@ -950,19 +950,27 @@ def get_type_by_name(type_name: str) -> ida_typeinf.tinfo_t:
     raise IDAError(f"Unable to retrieve {type_name} type info object")
 
 
-def paginate(data: list[T], offset: int, count: int) -> Page[T]:
+def resolve_page_bounds(offset: int, count: int) -> tuple[int, int]:
+    """Clamp pagination offset/count consistently with IDA_MCP_MAX_PAGE_SIZE."""
     max_page_size = _env_int_util("IDA_MCP_MAX_PAGE_SIZE", DEFAULT_MAX_PAGE_SIZE)
     if offset < 0:
         offset = 0
     if count <= 0:
-        count = min(max(0, len(data) - offset), max_page_size)
+        eff_count = max_page_size
     else:
-        count = min(count, max_page_size)
-    next_offset = offset + count
+        eff_count = min(count, max_page_size)
+    return offset, eff_count
+
+
+def paginate(data: list[T], offset: int, count: int) -> Page[T]:
+    offset, eff_count = resolve_page_bounds(offset, count)
+    if count <= 0:
+        eff_count = min(max(0, len(data) - offset), eff_count)
+    next_offset = offset + eff_count
     if next_offset >= len(data):
         next_offset = None
     return {
-        "data": data[offset : offset + count],
+        "data": data[offset : offset + eff_count],
         "next_offset": next_offset,
     }
 
@@ -1451,6 +1459,174 @@ def extract_function_constants(ea: int) -> list[dict]:
                         }
                     )
     return constants
+
+
+def scan_function_body(
+    ea: int,
+    *,
+    func: Any = None,
+    include_strings: bool = False,
+    include_constants: bool = False,
+    include_callees: bool = False,
+    include_comments: bool = False,
+    include_assembly: bool = False,
+    include_globals: bool = False,
+) -> dict[str, Any]:
+    """Walk `idautils.FuncItems(func.start_ea)` once, extracting requested facets.
+
+    Decodes each instruction at most once with `idaapi.decode_insn`, iterates
+    `idautils.XrefsFrom` at most once per item, and deduplicates targets before
+    calling `idaapi.get_func`, `idaapi.is_loaded`, or string lookups.
+    """
+    if func is None:
+        func = idaapi.get_func(ea)
+    if not func:
+        return {
+            "strings": [],
+            "constants": [],
+            "callees": [],
+            "comments": {},
+            "assembly": "" if include_assembly else None,
+            "globals": set(),
+        }
+
+    strings: list[String] = []
+    constants: list[dict[str, Any]] = []
+    callees: list[dict[str, str]] = []
+    comments: dict[str, dict[str, str]] = {}
+    global_refs: set[int] = set()
+
+    asm_lines: list[str] | None = None
+    asm_failed = False
+    if include_assembly:
+        try:
+            func_name: str = ida_funcs.get_func_name(func.start_ea) or "<unnamed>"
+            first_seg = idaapi.getseg(func.start_ea)
+            segment_name = idaapi.get_segm_name(first_seg) if first_seg else "UNKNOWN"
+            asm_lines = [f"{func_name} ({segment_name} @ {hex(func.start_ea)}):"]
+        except Exception:
+            asm_failed = True
+            asm_lines = None
+
+    need_decode = include_constants or include_callees
+    need_xrefs = include_strings or include_globals
+    insn = idaapi.insn_t() if need_decode else None
+    call_itypes = (idaapi.NN_call, idaapi.NN_callfi, idaapi.NN_callni)
+    callee_op_types = (idaapi.o_mem, idaapi.o_near, idaapi.o_far)
+
+    seen_string_targets: dict[int, String | None] = {}
+    seen_callee_targets: set[int] = set()
+    seen_global_targets: set[int] = set()
+
+    for item_ea in idautils.FuncItems(func.start_ea):
+        if need_decode:
+            decoded_len = idaapi.decode_insn(insn, item_ea)
+            if decoded_len > 0:
+                if include_constants:
+                    for op in insn.ops:
+                        if op.type == idaapi.o_imm:
+                            constants.append(
+                                {
+                                    "addr": hex(item_ea),
+                                    "value": hex(op.value),
+                                    "decimal": op.value,
+                                }
+                            )
+                if include_callees and insn.itype in call_itypes:
+                    target_type = idc.get_operand_type(item_ea, 0)
+                    if target_type in callee_op_types:
+                        target = idc.get_operand_value(item_ea, 0)
+                        if target not in seen_callee_targets:
+                            seen_callee_targets.add(target)
+                            callee_name = idc.get_name(target)
+                            if callee_name is not None:
+                                func_type = (
+                                    "internal"
+                                    if idaapi.get_func(target) is not None
+                                    else "external"
+                                )
+                                callees.append(
+                                    {
+                                        "addr": hex(target),
+                                        "name": callee_name,
+                                        "type": func_type,
+                                    }
+                                )
+
+        if need_xrefs:
+            for xref in idautils.XrefsFrom(item_ea, 0):
+                if xref.iscode:
+                    continue
+                target_ea = xref.to
+                if include_strings:
+                    if target_ea in seen_string_targets:
+                        cached = seen_string_targets[target_ea]
+                        if cached is not None:
+                            strings.append(cached.copy())
+                    else:
+                        str_type = ida_nalt.get_str_type(target_ea)
+                        if str_type != ida_nalt.STRTYPE_C:
+                            seen_string_targets[target_ea] = None
+                        else:
+                            entry: String | None = None
+                            try:
+                                str_content = idc.get_strlit_contents(target_ea)
+                                if str_content:
+                                    entry = String(
+                                        addr=hex(target_ea),
+                                        length=len(str_content),
+                                        string=str_content.decode(
+                                            "utf-8", errors="replace"
+                                        ),
+                                    )
+                            except Exception:
+                                entry = None
+                            seen_string_targets[target_ea] = entry
+                            if entry is not None:
+                                strings.append(entry.copy())
+
+                if include_globals and target_ea not in seen_global_targets:
+                    seen_global_targets.add(target_ea)
+                    if (
+                        idaapi.get_func(target_ea) is None
+                        and idaapi.is_loaded(target_ea)
+                    ):
+                        global_refs.add(target_ea)
+
+        if include_comments:
+            cmt = idaapi.get_cmt(item_ea, False)
+            if cmt:
+                comments[hex(item_ea)] = {"regular": cmt}
+            rcmt = idaapi.get_cmt(item_ea, True)
+            if rcmt:
+                comments.setdefault(hex(item_ea), {})["repeatable"] = rcmt
+
+        if include_assembly and not asm_failed and asm_lines is not None:
+            try:
+                mnem = idc.print_insn_mnem(item_ea) or ""
+                ops = []
+                for n in range(8):
+                    if idc.get_operand_type(item_ea, n) == idaapi.o_void:
+                        break
+                    ops.append(idc.print_operand(item_ea, n) or "")
+                instruction = f"{mnem} {', '.join(ops)}".rstrip()
+                asm_lines.append(f"{item_ea:x}  {instruction}")
+            except Exception:
+                asm_failed = True
+                asm_lines = None
+
+    assembly_out: str | None = None
+    if include_assembly and not asm_failed and asm_lines is not None:
+        assembly_out = "\n".join(asm_lines)
+
+    return {
+        "strings": strings,
+        "constants": constants,
+        "callees": callees,
+        "comments": comments,
+        "assembly": assembly_out,
+        "globals": global_refs,
+    }
 
 
 # ============================================================================

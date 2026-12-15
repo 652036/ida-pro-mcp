@@ -417,9 +417,9 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
     --muted: #b3b3b3;
     --border: #444444;
     --accent: #4da6ff;
-    --btn-bg: #0052cc;
-    --btn-hover: #0042a6;
-    --btn-text: #ffffff;
+    --btn-bg: #4da6ff;
+    --btn-hover: #7cc4ff;
+    --btn-text: #1a1a1a;
     --link: #7cc4ff;
     --link-visited: #b8a4ff;
     --secondary-bg: #2a2a2a;
@@ -489,6 +489,7 @@ fieldset {
   padding: 1rem 1.25rem;
   margin: 1.25rem 0 0;
   background: var(--surface);
+  min-width: 0;
 }
 
 legend {

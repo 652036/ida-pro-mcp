@@ -1,5 +1,6 @@
 import argparse
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -254,12 +255,24 @@ def _proxy_output_download(path: str) -> tuple[int, str, list[tuple[str, str]], 
                     pass
 
 
-def _forward_cancellation_to_ida(request: dict | str | bytes | bytearray) -> None:
-    """Best-effort fire-and-forget forwarding of notifications/cancelled to IDA."""
+_cancel_executor = ThreadPoolExecutor(
+    max_workers=4,
+    thread_name_prefix="ida-mcp-cancel",
+)
+
+
+def _forward_cancellation_to_ida(request: dict | str | bytes | bytearray) -> Future | None:
+    """Best-effort async forwarding of notifications/cancelled to IDA."""
+    def _send() -> None:
+        try:
+            _proxy_to_ida(request, timeout=2.0)
+        except Exception:
+            pass
+
     try:
-        _proxy_to_ida(request, timeout=2.0)
-    except Exception:
-        pass
+        return _cancel_executor.submit(_send)
+    except RuntimeError:
+        return None
 
 
 def dispatch_proxy(request: dict | str | bytes | bytearray) -> JsonRpcResponse | None:

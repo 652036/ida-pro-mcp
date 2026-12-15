@@ -317,9 +317,9 @@ def test_handle_tools_call_errors_when_database_missing():
             }
         )
         assert result is not None
-        assert result["result"]["isError"] is True
-        text = result["result"]["content"][0]["text"]
-        assert "database is required" in text
+        assert "error" in result
+        assert result["error"]["code"] == -32602
+        assert "database is required" in result["error"]["message"]
         assert not supmod.supervisor.forwarded
     finally:
         supmod.supervisor = old_supervisor
@@ -341,8 +341,9 @@ def test_handle_tools_call_errors_when_database_empty():
             }
         )
         assert result is not None
-        assert result["result"]["isError"] is True
-        assert "database is required" in result["result"]["content"][0]["text"]
+        assert "error" in result
+        assert result["error"]["code"] == -32602
+        assert "database is required" in result["error"]["message"]
     finally:
         supmod.supervisor = old_supervisor
 
@@ -2056,3 +2057,323 @@ def test_handle_tools_call_transport_error_evicts_dead_adopted_worker(monkeypatc
     assert res["result"]["isError"] is True
     assert "Worker for session 'adopted' is not reachable" in res["result"]["content"][0]["text"]
     assert "adopted" not in sup.sessions
+
+
+def test_lock_released_during_spawn_worker_and_discovery(tmp_path):
+    sample_a = tmp_path / "a.bin"
+    sample_b = tmp_path / "b.bin"
+    sample_a.write_bytes(b"a")
+    sample_b.write_bytes(b"b")
+
+    entered_spawn = Event()
+    release_spawn = Event()
+
+    class _BlockingSpawnSupervisor(_FakeSupervisor):
+        def _spawn_worker(self):
+            entered_spawn.set()
+            assert release_spawn.wait(timeout=5)
+            return super()._spawn_worker()
+
+    restore = _patch_discovery(instances=[], probe=False)
+    try:
+        sup = _BlockingSpawnSupervisor()
+        existing = supmod.WorkerSession(
+            session_id="existing",
+            input_path=str(sample_a.resolve()),
+            filename="a.bin",
+            process=_FakeProcess(),
+        )
+        with sup._lock:
+            sup._register_session_locked(existing, str(sample_a.resolve()))
+
+        result_holder: list[supmod.WorkerSession] = []
+        t = Thread(
+            target=lambda: result_holder.append(
+                sup.open_session(str(sample_b), session_id="b")
+            )
+        )
+        t.start()
+        assert entered_spawn.wait(timeout=5)
+
+        # While _spawn_worker is blocked, self._lock must be free for peek_session.
+        acquired = sup._lock.acquire(blocking=False)
+        try:
+            assert acquired, "self._lock must not be held during _spawn_worker"
+        finally:
+            if acquired:
+                sup._lock.release()
+        assert sup.peek_session("existing") is existing
+
+        release_spawn.set()
+        t.join(timeout=5)
+        assert len(result_holder) == 1
+        assert result_holder[0].session_id == "b"
+    finally:
+        restore()
+
+
+def test_two_phase_slot_reservation_enforces_max_workers_and_releases_on_error(tmp_path):
+    sample_a = tmp_path / "a.bin"
+    sample_b = tmp_path / "b.bin"
+    sample_a.write_bytes(b"a")
+    sample_b.write_bytes(b"b")
+
+    entered_spawn = Event()
+    release_spawn = Event()
+    spawn_count = 0
+    fail_first = True
+
+    class _SlotSupervisor(_FakeSupervisor):
+        def __init__(self):
+            super().__init__()
+            self.max_workers = 1
+
+        def _spawn_worker(self):
+            nonlocal spawn_count, fail_first
+            spawn_count += 1
+            if fail_first:
+                entered_spawn.set()
+                assert release_spawn.wait(timeout=5)
+                fail_first = False
+                raise RuntimeError("spawn exploded")
+            return super()._spawn_worker()
+
+    restore = _patch_discovery(instances=[], probe=False)
+    try:
+        sup = _SlotSupervisor()
+        errors: list[Exception] = []
+
+        def open_a():
+            try:
+                sup.open_session(str(sample_a), session_id="a")
+            except Exception as exc:
+                errors.append(exc)
+
+        t = Thread(target=open_a)
+        t.start()
+        assert entered_spawn.wait(timeout=5)
+
+        # Slot is reserved even before worker finishes spawning.
+        assert sup._pending_worker_spawns == 1
+        with pytest.raises(RuntimeError, match="Maximum idalib worker count reached"):
+            sup.open_session(str(sample_b), session_id="b")
+        assert spawn_count == 1
+
+        release_spawn.set()
+        t.join(timeout=5)
+        assert len(errors) == 1 and "spawn exploded" in str(errors[0])
+        assert sup._pending_worker_spawns == 0
+
+        # After failed spawn releases slot, subsequent open succeeds.
+        session_b = sup.open_session(str(sample_b), session_id="b")
+        assert session_b.session_id == "b"
+        assert sup._pending_worker_spawns == 0
+    finally:
+        restore()
+
+
+def test_per_path_single_flight_deduplicates_concurrent_opens(tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+
+    entered_open = Event()
+    release_open = Event()
+    spawn_calls = 0
+
+    class _SingleFlightSupervisor(_FakeSupervisor):
+        def _spawn_worker(self):
+            nonlocal spawn_calls
+            spawn_calls += 1
+            return super()._spawn_worker()
+
+        def call_worker_tool(self, worker, name, arguments=None, *, timeout=None):
+            if name == "idb_open":
+                entered_open.set()
+                assert release_open.wait(timeout=5)
+            return super().call_worker_tool(worker, name, arguments, timeout=timeout)
+
+    restore = _patch_discovery(instances=[], probe=False)
+    try:
+        sup = _SingleFlightSupervisor()
+        results: list[supmod.WorkerSession] = []
+
+        t1 = Thread(target=lambda: results.append(sup.open_session(str(sample), session_id="s1")))
+        t1.start()
+        assert entered_open.wait(timeout=5)
+
+        t2 = Thread(target=lambda: results.append(sup.open_session(str(sample), session_id="s2")))
+        t2.start()
+
+        # Give t2 a moment to block on _opening_paths event, then release t1.
+        supmod.time.sleep(0.05)
+        release_open.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+        assert len(results) == 2
+        assert results[0] is results[1]
+        assert spawn_calls == 1
+        assert len(sup.opened) == 1
+        assert sup._opening_paths == {}
+    finally:
+        restore()
+
+
+def test_schema_spawn_event_deduplicates_concurrent_schema_queries():
+    entered_spawn = Event()
+    release_spawn = Event()
+    spawn_calls = 0
+
+    class _SchemaSupervisor(_FakeSupervisor):
+        def _spawn_worker(self):
+            nonlocal spawn_calls
+            spawn_calls += 1
+            entered_spawn.set()
+            assert release_spawn.wait(timeout=5)
+            return super()._spawn_worker()
+
+    sup = _SchemaSupervisor()
+    results: list[supmod.WorkerSession] = []
+
+    t1 = Thread(target=lambda: results.append(sup._schema_or_idle_worker()))
+    t1.start()
+    assert entered_spawn.wait(timeout=5)
+
+    t2 = Thread(target=lambda: results.append(sup._schema_or_idle_worker()))
+    t2.start()
+    supmod.time.sleep(0.05)
+    release_spawn.set()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert len(results) == 2
+    assert results[0] is results[1]
+    assert spawn_calls == 1
+    assert sup._schema_spawn_event is None
+
+
+def test_cas_eviction_preserves_newer_session_after_unlocked_probe(tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    resolved = str(sample.resolve())
+
+    stale = supmod.WorkerSession(
+        session_id="shared",
+        input_path=resolved,
+        filename="sample.bin",
+        process=_DeadProcess(),
+    )
+    fresh = supmod.WorkerSession(
+        session_id="shared",
+        input_path=resolved,
+        filename="sample.bin",
+        process=_FakeProcess(),
+    )
+
+    class _CasSupervisor(_FakeSupervisor):
+        def _session_is_usable(self, session):
+            if session is stale:
+                # While probing stale outside self._lock, another thread replaces it.
+                with self._lock:
+                    self._register_session_locked(fresh, resolved)
+                return False
+            return True
+
+    sup = _CasSupervisor()
+    with sup._lock:
+        sup._register_session_locked(stale, resolved)
+
+    assert sup._check_existing_path_session(resolved) is None
+    # CAS eviction must NOT have removed `fresh`.
+    assert sup.sessions.get("shared") is fresh
+
+
+def test_shutdown_gen_terminates_late_spawn_without_registering(tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+
+    entered_spawn = Event()
+    release_spawn = Event()
+    spawned: list[supmod.WorkerSession] = []
+
+    class _LateSpawnSupervisor(_FakeSupervisor):
+        def _spawn_worker(self):
+            entered_spawn.set()
+            assert release_spawn.wait(timeout=5)
+            worker = super()._spawn_worker()
+            spawned.append(worker)
+            return worker
+
+    restore = _patch_discovery(instances=[], probe=False)
+    try:
+        sup = _LateSpawnSupervisor()
+        errors: list[Exception] = []
+
+        def run_open():
+            try:
+                sup.open_session(str(sample), session_id="late")
+            except Exception as exc:
+                errors.append(exc)
+
+        t = Thread(target=run_open)
+        t.start()
+        assert entered_spawn.wait(timeout=5)
+
+        sup.shutdown()
+        release_spawn.set()
+        t.join(timeout=5)
+
+        assert len(errors) == 1
+        assert "shut down" in str(errors[0]).lower()
+        assert sup.sessions == {}
+        assert sup.path_to_session == {}
+        assert sup._pending_worker_spawns == 0
+        assert len(spawned) == 1
+        assert spawned[0].process.returncode == 0
+    finally:
+        restore()
+
+
+def test_prune_dead_worker_sessions_locked_does_not_terminate_under_lock(tmp_path):
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"x")
+    terminated_under_lock: list[bool] = []
+
+    class _PruneCheckSupervisor(_FakeSupervisor):
+        def _terminate_worker(self, worker):
+            # In another thread, try acquiring self._lock; if held by caller, acquire fails.
+            held = [False]
+
+            def probe_lock():
+                acq = self._lock.acquire(blocking=False)
+                if acq:
+                    self._lock.release()
+                else:
+                    held[0] = True
+
+            th = Thread(target=probe_lock)
+            th.start()
+            th.join(timeout=5)
+            terminated_under_lock.append(held[0])
+            super()._terminate_worker(worker)
+
+    sup = _PruneCheckSupervisor()
+    dead = supmod.WorkerSession(
+        session_id="dead",
+        input_path=str(sample.resolve()),
+        filename="sample.bin",
+        process=_DeadProcess(),
+        backend="worker",
+        owned=True,
+    )
+    with sup._lock:
+        sup._register_session_locked(dead, str(sample.resolve()))
+
+    worker = sup._allocate_worker()
+    try:
+        assert worker is not None
+        assert "dead" not in sup.sessions
+        assert terminated_under_lock == [False]
+    finally:
+        sup._release_worker_slot()
+
