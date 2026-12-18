@@ -14,7 +14,7 @@ import idautils
 import idc
 
 from .rpc import resource
-from .sync import idasync
+from .sync import IDAError, idasync
 from .utils import (
     Metadata,
     Segment,
@@ -159,41 +159,60 @@ def selection_resource() -> dict:
 # Type Information
 # ============================================================================
 
+_MAX_RESOURCE_TYPES = 200
+_MAX_RESOURCE_STRUCTS = 200
+
 
 @resource("ida://types")
 @idasync
-def types_resource() -> list[dict]:
-    """Get all local types"""
+def types_resource() -> dict:
+    """Get local types (bounded; use paginated type tools for complete listings)"""
     types = []
+    total = 0
     for ordinal in range(1, compat.get_ordinal_limit(None)):
         tif = ida_typeinf.tinfo_t()
         if tif.get_numbered_type(None, ordinal):
-            name = tif.get_type_name()
-            types.append({"ordinal": ordinal, "name": name, "type": str(tif)})
-    return types
+            total += 1
+            if len(types) < _MAX_RESOURCE_TYPES:
+                name = tif.get_type_name()
+                types.append({"ordinal": ordinal, "name": name, "type": str(tif)})
+    return {
+        "types": types,
+        "total": total,
+        "truncated": total > _MAX_RESOURCE_TYPES,
+        "limit": _MAX_RESOURCE_TYPES,
+    }
 
 
 @resource("ida://structs")
 @idasync
-def structs_resource() -> list[dict]:
-    """Get all structures/unions"""
+def structs_resource() -> dict:
+    """Get structures/unions (bounded; use paginated type tools for complete listings)"""
     structs = []
+    total = 0
     limit = compat.get_ordinal_limit()
     for ordinal in range(1, limit):
         tif = ida_typeinf.tinfo_t()
         if tif.get_numbered_type(None, ordinal) and tif.is_udt():
-            udt_data = ida_typeinf.udt_type_data_t()
-            is_union = False
-            if tif.get_udt_details(udt_data):
-                is_union = udt_data.is_union
-            structs.append(
-                {
-                    "name": tif.get_type_name(),
-                    "size": hex(tif.get_size()),
-                    "is_union": is_union,
-                }
-            )
-    return structs
+            total += 1
+            if len(structs) < _MAX_RESOURCE_STRUCTS:
+                udt_data = ida_typeinf.udt_type_data_t()
+                is_union = False
+                if tif.get_udt_details(udt_data):
+                    is_union = udt_data.is_union
+                structs.append(
+                    {
+                        "name": tif.get_type_name(),
+                        "size": hex(tif.get_size()),
+                        "is_union": is_union,
+                    }
+                )
+    return {
+        "structs": structs,
+        "total": total,
+        "truncated": total > _MAX_RESOURCE_STRUCTS,
+        "limit": _MAX_RESOURCE_STRUCTS,
+    }
 
 
 @resource("ida://struct/{name}")
@@ -202,14 +221,14 @@ def struct_name_resource(name: Annotated[str, "Structure name"]) -> dict:
     """Get structure definition with fields"""
     tif = ida_typeinf.tinfo_t()
     if not tif.get_named_type(None, name):
-        return {"error": f"Structure not found: {name}"}
+        raise IDAError(f"Structure not found: {name}")
 
     if not tif.is_udt():
-        return {"error": f"'{name}' is not a structure/union"}
+        raise IDAError(f"'{name}' is not a structure/union")
 
     udt_data = ida_typeinf.udt_type_data_t()
     if not tif.get_udt_details(udt_data):
-        return {"error": f"Failed to get struct details for '{name}'"}
+        raise IDAError(f"Failed to get struct details for '{name}'")
 
     members = []
     for member in udt_data:
@@ -256,7 +275,7 @@ def import_name_resource(name: Annotated[str, "Import name"]) -> dict:
         if result:
             return result
 
-    return {"error": f"Import not found: {name}"}
+    raise IDAError(f"Import not found: {name}")
 
 
 @resource("ida://export/{name}")
@@ -276,7 +295,7 @@ def export_name_resource(name: Annotated[str, "Export name"]) -> dict:
                 "ordinal": ordinal,
             }
 
-    return {"error": f"Export not found: {name}"}
+    raise IDAError(f"Export not found: {name}")
 
 
 # ============================================================================

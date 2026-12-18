@@ -8,12 +8,13 @@ routes IDA-facing calls to per-database ``idalib_server`` worker subprocesses.
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import OrderedDict, deque
 import http.client
 import importlib.util
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -24,8 +25,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from threading import Event, RLock
+from threading import Event, RLock, local as thread_local
 from typing import Annotated, Any, TypedDict
+from urllib.parse import urlparse
 
 
 logger = logging.getLogger(__name__)
@@ -102,6 +104,13 @@ PARTIAL_DATABASE_EXTENSIONS = (".id0", ".id1", ".id2", ".nam", ".til")
 # Set IDA_MCP_OPEN_TIMEOUT=0 to wait indefinitely (previous behavior).
 WORKER_OPEN_TIMEOUT_SEC = _env_float("IDA_MCP_OPEN_TIMEOUT", 1800.0)
 
+# Short startup timeout when spawning a schema-only worker for tools/list or
+# resources/list discovery so stdio/HTTP clients are never blocked for 120s.
+WORKER_SCHEMA_TIMEOUT_SEC = _env_float("IDA_MCP_SCHEMA_WORKER_TIMEOUT", 5.0)
+
+_OUTPUT_PATH_RE = re.compile(r"^/output/([a-f0-9-]+)\.(\w+)$")
+_OUTPUT_OWNER_CACHE_MAX = 512
+
 
 def _import_zeromcp():
     """Import vendored zeromcp without importing ida_mcp/__init__.py."""
@@ -111,16 +120,33 @@ def _import_zeromcp():
     sys.path.insert(0, str(pkg_dir))
     try:
         from zeromcp import (  # type: ignore
+            EXTERNAL_BASE_HEADER,
+            McpHttpRequestHandler,
             McpServer,
             ToolErrorResult,
             build_tool_call_envelope,
+            get_current_request_external_base_url,
         )
     finally:
         sys.path.remove(str(pkg_dir))
-    return McpServer, ToolErrorResult, build_tool_call_envelope
+    return (
+        EXTERNAL_BASE_HEADER,
+        McpHttpRequestHandler,
+        McpServer,
+        ToolErrorResult,
+        build_tool_call_envelope,
+        get_current_request_external_base_url,
+    )
 
 
-McpServer, ToolErrorResult, build_tool_call_envelope = _import_zeromcp()
+(
+    EXTERNAL_BASE_HEADER,
+    McpHttpRequestHandler,
+    McpServer,
+    ToolErrorResult,
+    build_tool_call_envelope,
+    get_current_request_external_base_url,
+) = _import_zeromcp()
 
 
 def _import_discovery():
@@ -272,6 +298,8 @@ class IdalibSupervisor:
         self._opening_paths: dict[str, Event] = {}
         self._schema_spawn_event: Event | None = None
         self._shutdown_gen: int = 0
+        self._output_owners: OrderedDict[str, str] = OrderedDict()
+        self._spawn_ready_timeout = thread_local()
 
     def _acquire_worker_conn(
         self, host: str, port: int, timeout: float | None
@@ -383,8 +411,12 @@ class IdalibSupervisor:
             owned=True,
             pid=process.pid,
         )
+        ready_timeout = getattr(self._spawn_ready_timeout, "value", None)
         try:
-            self._wait_worker_ready(worker)
+            self._wait_worker_ready(
+                worker,
+                timeout=ready_timeout if ready_timeout is not None else 120.0,
+            )
         except Exception:
             self._terminate_worker(worker)
             raise
@@ -481,7 +513,7 @@ class IdalibSupervisor:
             self._terminate_worker(schema)
         self._close_all_worker_conns()
 
-    def _schema_or_idle_worker(self) -> WorkerSession:
+    def _schema_or_idle_worker(self, *, timeout: float | None = None) -> WorkerSession:
         while True:
             spawn_event: Event | None = None
             wait_event: Event | None = None
@@ -499,10 +531,13 @@ class IdalibSupervisor:
                     start_gen = self._shutdown_gen
 
             if wait_event is not None:
-                wait_event.wait()
+                if not wait_event.wait(timeout=timeout):
+                    raise TimeoutError("Timed out waiting for idalib schema worker")
                 continue
 
             worker: WorkerSession | None = None
+            prev_timeout = getattr(self._spawn_ready_timeout, "value", None)
+            self._spawn_ready_timeout.value = timeout
             try:
                 worker = self._spawn_worker()
                 existing: WorkerSession | None = None
@@ -522,6 +557,7 @@ class IdalibSupervisor:
                     return existing
                 return worker
             finally:
+                self._spawn_ready_timeout.value = prev_timeout
                 with self._lock:
                     if self._schema_spawn_event is spawn_event:
                         self._schema_spawn_event = None
@@ -610,6 +646,22 @@ class IdalibSupervisor:
             return f"/mcp?ext={','.join(enabled)}"
         return "/mcp"
 
+    def _worker_request_headers(self) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "Connection": "keep-alive",
+        }
+        proto_version = getattr(self.mcp._protocol_version, "data", None) or getattr(
+            self.mcp, "_stdio_protocol_version", None
+        )
+        if proto_version:
+            headers["Mcp-Protocol-Version"] = proto_version
+        external_base_url = get_current_request_external_base_url()
+        if external_base_url:
+            headers[EXTERNAL_BASE_HEADER] = external_base_url
+        return headers
+
     def _worker_rpc(
         self,
         worker: WorkerSession,
@@ -619,11 +671,7 @@ class IdalibSupervisor:
     ) -> dict[str, Any]:
         body = json.dumps(payload).encode("utf-8")
         path = self._worker_request_path()
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "Connection": "keep-alive",
-        }
+        headers = self._worker_request_headers()
         is_tool_call = payload.get("method") == "tools/call"
         conn, reused = self._acquire_worker_conn(worker.host, worker.port, timeout)
         while True:
@@ -673,6 +721,103 @@ class IdalibSupervisor:
                         conn.close()
                     except Exception:
                         pass
+
+    def _remember_output_owner(self, response: Any, session_id: str) -> None:
+        if not isinstance(response, dict):
+            return
+        result = response.get("result")
+        if not isinstance(result, dict):
+            return
+        meta = result.get("_meta")
+        if not isinstance(meta, dict):
+            return
+        ida_meta = meta.get("ida_mcp")
+        if not isinstance(ida_meta, dict):
+            return
+        output_id = ida_meta.get("output_id")
+        if not isinstance(output_id, str) or not output_id:
+            return
+        with self._lock:
+            self._output_owners.pop(output_id, None)
+            self._output_owners[output_id] = session_id
+            while len(self._output_owners) > _OUTPUT_OWNER_CACHE_MAX:
+                self._output_owners.popitem(last=False)
+
+    def _fetch_worker_output(
+        self,
+        worker: WorkerSession,
+        path: str,
+        *,
+        timeout: float | None = 30.0,
+    ) -> tuple[int, str, list[tuple[str, str]], bytes]:
+        conn, reused = self._acquire_worker_conn(worker.host, worker.port, timeout)
+        while True:
+            keep_conn = False
+            try:
+                conn.request("GET", path, headers={"Connection": "keep-alive"})
+                response = conn.getresponse()
+                body = response.read()
+                keep_conn = response.status < 400 and not getattr(response, "will_close", False)
+                return response.status, response.reason, response.getheaders(), body
+            except _STALE_SOCKET_ERRORS:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused:
+                    conn = http.client.HTTPConnection(worker.host, worker.port, timeout=timeout)
+                    reused = False
+                    continue
+                raise
+            finally:
+                if keep_conn:
+                    self._release_worker_conn(worker.host, worker.port, timeout, conn)
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    def proxy_output_download(
+        self,
+        path: str,
+        *,
+        output_id: str | None = None,
+        timeout: float | None = 30.0,
+    ) -> tuple[int, str, list[tuple[str, str]], bytes] | None:
+        """Proxy GET /output/<id>.<ext> to the owning worker (with fallback across active sessions)."""
+        candidates: list[WorkerSession] = []
+        seen_ids: set[str] = set()
+        with self._lock:
+            if output_id:
+                owner_id = self._output_owners.get(output_id)
+                if owner_id and owner_id in self.sessions:
+                    candidates.append(self.sessions[owner_id])
+                    seen_ids.add(owner_id)
+            for sid, session in self.sessions.items():
+                if sid not in seen_ids:
+                    candidates.append(session)
+                    seen_ids.add(sid)
+
+        last_not_found: tuple[int, str, list[tuple[str, str]], bytes] | None = None
+        last_error: Exception | None = None
+        for worker in candidates:
+            try:
+                status, reason, resp_headers, body = self._fetch_worker_output(
+                    worker, path, timeout=timeout
+                )
+            except Exception as e:
+                last_error = e
+                continue
+            if status != 404:
+                return status, reason, resp_headers, body
+            last_not_found = (status, reason, resp_headers, body)
+
+        if last_not_found is not None:
+            return last_not_found
+        if last_error is not None:
+            raise last_error
+        return None
 
     def forward_cancellation(self, payload: dict[str, Any]) -> list[Future]:
         """Best-effort async fan-out of notifications/cancelled to active workers."""
@@ -1611,8 +1756,13 @@ class IdalibSupervisor:
             cached = self._tools_cache.get(cache_key)
         if cached is not None:
             return json.loads(cached)
-        worker = self._schema_or_idle_worker()
-        response = self._worker_rpc(worker, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        timeout = WORKER_SCHEMA_TIMEOUT_SEC
+        worker = self._schema_or_idle_worker(timeout=timeout)
+        response = self._worker_rpc(
+            worker,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            timeout=timeout,
+        )
         tools = response.get("result", {}).get("tools", [])
         filtered = [t for t in tools if t.get("name") not in IDB_MANAGEMENT_TOOLS]
         injected = [self._inject_database_arg(t) for t in filtered]
@@ -1644,8 +1794,13 @@ class IdalibSupervisor:
             cached = self._resources_cache.get(method)
         if cached is not None:
             return json.loads(cached)
-        worker = self._schema_or_idle_worker()
-        response = self._worker_rpc(worker, {"jsonrpc": "2.0", "id": 1, "method": method})
+        timeout = WORKER_SCHEMA_TIMEOUT_SEC
+        worker = self._schema_or_idle_worker(timeout=timeout)
+        response = self._worker_rpc(
+            worker,
+            {"jsonrpc": "2.0", "id": 1, "method": method},
+            timeout=timeout,
+        )
         key = "resources" if method == "resources/list" else "resourceTemplates"
         items = response.get("result", {}).get(key, [])
         cached = json.dumps(items, separators=(",", ":"))
@@ -1676,7 +1831,11 @@ def _call_tool_result(result: Any, *, is_error: bool = False) -> dict:
     )
 
 
-def _jsonrpc_result(request_id: Any, result: Any) -> dict:
+def _jsonrpc_result(
+    request_id: Any, result: Any, *, is_notification: bool = False
+) -> dict | None:
+    if is_notification:
+        return None
     return {"jsonrpc": "2.0", "result": result, "id": request_id}
 
 
@@ -1767,14 +1926,25 @@ def databases_resource() -> dict:
     return {"databases": databases, "count": len(databases)}
 
 
-def _handle_tools_list(request_obj: dict[str, Any]) -> dict[str, Any]:
+def _handle_tools_list(request_obj: dict[str, Any]) -> dict[str, Any] | None:
+    if "id" not in request_obj:
+        return None
     sup = _require_supervisor()
     local_tools = mcp._mcp_tools_list().get("tools", [])
-    worker_tools = sup.worker_tools()
+    try:
+        worker_tools = sup.worker_tools()
+    except Exception as e:
+        logger.warning(
+            "Worker tool discovery unavailable (%s); returning local supervisor tools only",
+            e,
+        )
+        worker_tools = []
     return _jsonrpc_result(request_obj.get("id"), {"tools": worker_tools + local_tools})
 
 
-def _busy_timeout_error_response(request_id: Any, database: str) -> dict[str, Any]:
+def _busy_timeout_error_response(
+    request_id: Any, database: str, *, is_notification: bool = False
+) -> dict[str, Any] | None:
     return _jsonrpc_result(
         request_id,
         _call_tool_result(
@@ -1789,6 +1959,7 @@ def _busy_timeout_error_response(request_id: Any, database: str) -> dict[str, An
             },
             is_error=True,
         ),
+        is_notification=is_notification,
     )
 
 
@@ -1845,7 +2016,11 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
                 session.last_healthy_at = None
             session = sup.resolve_session(database)
     except Exception as e:
-        return _jsonrpc_result(request_id, _call_tool_result({"error": str(e)}, is_error=True))
+        return _jsonrpc_result(
+            request_id,
+            _call_tool_result({"error": str(e)}, is_error=True),
+            is_notification=is_notification,
+        )
 
     forwarded_params = dict(params)
     forwarded_params["arguments"] = arguments
@@ -1855,11 +2030,12 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
     timeout = WORKER_CALL_TIMEOUT_SEC or None
     try:
         result = sup._worker_rpc(session, forwarded, timeout=timeout)
+        sup._remember_output_owner(result, session.session_id)
         with sup._lock:
             session.unresponsive_since = None
             session.last_healthy_at = time.monotonic()
             session.last_accessed = datetime.now()
-        return result
+        return None if is_notification else result
     except socket.timeout:
         with sup._lock:
             wedged = sup._record_health_state(session, "busy")
@@ -1870,9 +2046,13 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
                 sup.resolve_session(database)
             except Exception as e:
                 return _jsonrpc_result(
-                    request_id, _call_tool_result({"error": str(e)}, is_error=True)
+                    request_id,
+                    _call_tool_result({"error": str(e)}, is_error=True),
+                    is_notification=is_notification,
                 )
-        return _busy_timeout_error_response(request_id, database)
+        return _busy_timeout_error_response(
+            request_id, database, is_notification=is_notification
+        )
     except (ConnectionError, OSError, http.client.HTTPException) as transport_err:
         with sup._lock:
             session.last_healthy_at = None
@@ -1880,55 +2060,103 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
             replacement = sup.resolve_session(database)
         except Exception as e:
             return _jsonrpc_result(
-                request_id, _call_tool_result({"error": str(e)}, is_error=True)
+                request_id,
+                _call_tool_result({"error": str(e)}, is_error=True),
+                is_notification=is_notification,
             )
         if replacement is not session and isinstance(transport_err, _WorkerConnectError):
             try:
                 result = sup._worker_rpc(replacement, forwarded, timeout=timeout)
+                sup._remember_output_owner(result, replacement.session_id)
                 with sup._lock:
                     replacement.unresponsive_since = None
                     replacement.last_healthy_at = time.monotonic()
                     replacement.last_accessed = datetime.now()
-                return result
+                return None if is_notification else result
             except socket.timeout:
                 with sup._lock:
                     sup._record_health_state(replacement, "busy")
-                return _busy_timeout_error_response(request_id, database)
+                return _busy_timeout_error_response(
+                    request_id, database, is_notification=is_notification
+                )
             except Exception as retry_err:
                 return _jsonrpc_result(
-                    request_id, _call_tool_result({"error": str(retry_err)}, is_error=True)
+                    request_id,
+                    _call_tool_result({"error": str(retry_err)}, is_error=True),
+                    is_notification=is_notification,
                 )
         return _jsonrpc_result(
-            request_id, _call_tool_result({"error": str(transport_err)}, is_error=True)
+            request_id,
+            _call_tool_result({"error": str(transport_err)}, is_error=True),
+            is_notification=is_notification,
         )
     except Exception as e:
-        return _jsonrpc_result(request_id, _call_tool_result({"error": str(e)}, is_error=True))
+        return _jsonrpc_result(
+            request_id,
+            _call_tool_result({"error": str(e)}, is_error=True),
+            is_notification=is_notification,
+        )
 
 
-def _handle_resources_list(request_obj: dict[str, Any]) -> dict[str, Any]:
+def _handle_resources_list(request_obj: dict[str, Any]) -> dict[str, Any] | None:
+    if "id" not in request_obj:
+        return None
     sup = _require_supervisor()
     local = mcp._mcp_resources_list().get("resources", [])
-    worker = sup.worker_resources("resources/list")
+    try:
+        worker = sup.worker_resources("resources/list")
+    except Exception as e:
+        logger.warning(
+            "Worker resource discovery unavailable (%s); returning local supervisor resources only",
+            e,
+        )
+        worker = []
     return _jsonrpc_result(request_obj.get("id"), {"resources": local + worker})
 
 
-def _handle_resource_templates_list(request_obj: dict[str, Any]) -> dict[str, Any]:
+def _handle_resource_templates_list(request_obj: dict[str, Any]) -> dict[str, Any] | None:
+    if "id" not in request_obj:
+        return None
     sup = _require_supervisor()
     local = mcp._mcp_resource_templates_list().get("resourceTemplates", [])
-    worker = sup.worker_resources("resources/templates/list")
+    try:
+        worker = sup.worker_resources("resources/templates/list")
+    except Exception as e:
+        logger.warning(
+            "Worker resource template discovery unavailable (%s); returning local supervisor templates only",
+            e,
+        )
+        worker = []
     return _jsonrpc_result(request_obj.get("id"), {"resourceTemplates": local + worker})
 
 
 def _handle_resources_read(request_obj: dict[str, Any]) -> dict[str, Any] | None:
-    uri = (request_obj.get("params") or {}).get("uri", "")
+    request_id = request_obj.get("id")
+    is_notification = "id" not in request_obj
+    params = request_obj.get("params")
+    if not isinstance(params, dict):
+        return _jsonrpc_error(
+            request_id,
+            -32602,
+            "Invalid params: resources/read params must be a JSON object",
+            is_notification=is_notification,
+        )
+    uri = params.get("uri")
+    if not isinstance(uri, str) or not uri:
+        return _jsonrpc_error(
+            request_id,
+            -32602,
+            "Invalid params: 'uri' must be a non-empty string",
+            is_notification=is_notification,
+        )
     if uri == "ida://databases":
         return _original_dispatch(request_obj)
     return _jsonrpc_error(
-        request_obj.get("id"),
+        request_id,
         -32001,
         f"Resource '{uri}' is not routable from idalib-mcp. "
         "Use tools with an explicit database= argument instead.",
-        is_notification="id" not in request_obj,
+        is_notification=is_notification,
     )
 
 
@@ -1970,6 +2198,40 @@ def dispatch_supervisor(request: dict | str | bytes | bytearray) -> dict | None:
         return _original_dispatch(request_obj)
 
     return _original_dispatch(request_obj)
+
+
+class SupervisorHttpRequestHandler(McpHttpRequestHandler):
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        match = _OUTPUT_PATH_RE.match(parsed.path)
+        if match:
+            if not self._check_api_request():
+                return
+            sup = supervisor
+            if sup is None:
+                self.send_error(503, "Supervisor not initialized")
+                return
+            output_id = match.group(1)
+            try:
+                proxied = sup.proxy_output_download(parsed.path, output_id=output_id)
+            except Exception as e:
+                self.send_error(502, f"Failed to proxy output download: {e}")
+                return
+            if proxied is None:
+                self.send_error(404, f"Output not found: {output_id}")
+                return
+
+            status, _, response_headers, body = proxied
+            self.send_response(status)
+            for header, value in response_headers:
+                if header.lower() == "transfer-encoding":
+                    continue
+                self.send_header(header, value)
+            self.send_cors_headers()
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        super().do_GET()
 
 
 def main() -> None:
@@ -2034,7 +2296,13 @@ def main() -> None:
         else:
             # Threaded: a call to one busy worker must not block requests
             # aimed at a different, idle one.
-            mcp.serve(host=args.host, port=args.port, background=False, threaded=True)
+            mcp.serve(
+                host=args.host,
+                port=args.port,
+                background=False,
+                threaded=True,
+                request_handler=SupervisorHttpRequestHandler,
+            )
     finally:
         if supervisor is not None:
             supervisor.shutdown()

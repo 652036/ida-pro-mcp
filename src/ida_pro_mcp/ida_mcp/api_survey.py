@@ -89,9 +89,14 @@ class SurveyBinaryResult(TypedDict, total=False):
     statistics: SurveyStatistics
     segments: list[SurveySegmentInfo]
     entrypoints: list[SurveyEntrypoint]
+    entrypoints_total: int
+    entrypoints_truncated: bool
     interesting_strings: list[SurveyInterestingString]
     interesting_functions: list[SurveyInterestingFunction]
     imports_by_category: SurveyImportsByCategory
+    imports_total: int
+    imports_by_category_totals: dict[str, int]
+    imports_truncated: bool
     call_graph_summary: SurveyCallGraphSummary
     _note: str
 
@@ -103,6 +108,12 @@ _MAX_STRING_ITER = 5_000
 
 # Max xrefs to materialize per string.
 _MAX_XREFS_PER_STRING = 200
+
+# Max entrypoints included in survey_binary output.
+_MAX_SURVEY_ENTRYPOINTS = 100
+
+# Max imports included per category in survey_binary output.
+_MAX_SURVEY_IMPORTS_PER_CATEGORY = 30
 
 # Import category rules: keyword -> category name.
 # Order matters: first match wins.
@@ -184,14 +195,22 @@ def _build_segments() -> list[dict]:
     return segments
 
 
-def _build_entrypoints() -> list[dict]:
+def _build_entrypoints_bounded(
+    limit: int = _MAX_SURVEY_ENTRYPOINTS,
+) -> tuple[list[dict], int, bool]:
     entrypoints = []
     entry_count = compat.get_entry_qty()
-    for i in range(entry_count):
+    cap = min(entry_count, limit) if limit > 0 else entry_count
+    for i in range(cap):
         ordinal = compat.get_entry_ordinal(i)
         ea = compat.get_entry(ordinal)
         name = compat.get_entry_name(ordinal)
         entrypoints.append({"addr": hex(ea), "name": name, "ordinal": ordinal})
+    return entrypoints, entry_count, entry_count > cap
+
+
+def _build_entrypoints() -> list[dict]:
+    entrypoints, _, _ = _build_entrypoints_bounded()
     return entrypoints
 
 
@@ -320,7 +339,9 @@ def _build_interesting_functions(func_eas: list[int], truncated: bool) -> list[d
     return result
 
 
-def _build_imports_by_category() -> dict[str, list[dict]]:
+def _build_imports_by_category_bounded(
+    per_category_limit: int = _MAX_SURVEY_IMPORTS_PER_CATEGORY,
+) -> tuple[dict[str, list[dict]], dict[str, int], int, bool]:
     import ida_nalt
 
     categories: dict[str, list[dict]] = {
@@ -331,6 +352,9 @@ def _build_imports_by_category() -> dict[str, list[dict]]:
         "registry": [],
         "other": [],
     }
+    category_totals: dict[str, int] = {k: 0 for k in categories}
+    total_imports = 0
+    truncated = False
 
     nimps = ida_nalt.get_import_module_qty()
     for i in range(nimps):
@@ -347,12 +371,22 @@ def _build_imports_by_category() -> dict[str, list[dict]]:
 
         for ea, name in collected:
             cat = _classify_import(name)
-            categories[cat].append({
-                "addr": hex(ea),
-                "name": name,
-                "module": module_name,
-            })
+            total_imports += 1
+            category_totals[cat] += 1
+            if per_category_limit <= 0 or len(categories[cat]) < per_category_limit:
+                categories[cat].append({
+                    "addr": hex(ea),
+                    "name": name,
+                    "module": module_name,
+                })
+            else:
+                truncated = True
 
+    return categories, category_totals, total_imports, truncated
+
+
+def _build_imports_by_category() -> dict[str, list[dict]]:
+    categories, _, _, _ = _build_imports_by_category_bounded()
     return categories
 
 
@@ -526,23 +560,51 @@ def survey_binary(
         all_func_eas, len(strings), len(segments), minimal
     )
 
+    entrypoints, entrypoints_total, entrypoints_truncated = _build_entrypoints_bounded()
+
     result: dict = {
         "metadata": _build_metadata(),
         "statistics": statistics,
         "segments": segments,
-        "entrypoints": _build_entrypoints(),
+        "entrypoints": entrypoints,
+        "entrypoints_total": entrypoints_total,
+        "entrypoints_truncated": entrypoints_truncated,
     }
 
+    notes: list[str] = []
+    if entrypoints_truncated:
+        notes.append(
+            f"Entrypoints capped at {len(entrypoints)} of {entrypoints_total}; "
+            "use the paginated exports tool for the full list."
+        )
+
     if not minimal:
+        (
+            imports_by_category,
+            imports_by_category_totals,
+            imports_total,
+            imports_truncated,
+        ) = _build_imports_by_category_bounded()
         result["interesting_strings"] = _build_interesting_strings()
         result["interesting_functions"] = interesting_functions
-        result["imports_by_category"] = _build_imports_by_category()
+        result["imports_by_category"] = imports_by_category
+        result["imports_total"] = imports_total
+        result["imports_by_category_totals"] = imports_by_category_totals
+        result["imports_truncated"] = imports_truncated
         result["call_graph_summary"] = call_graph_summary
+        if imports_truncated:
+            notes.append(
+                f"Imports capped at {_MAX_SURVEY_IMPORTS_PER_CATEGORY} per category "
+                f"({imports_total} total); use the paginated imports tool for the full list."
+            )
 
     if truncated:
-        result["_note"] = (
+        notes.append(
             f"Binary has {len(all_func_eas)} functions; "
             f"xref analysis was limited to the first {_MAX_FUNC_ITER} for performance."
         )
+
+    if notes:
+        result["_note"] = " ".join(notes)
 
     return result
