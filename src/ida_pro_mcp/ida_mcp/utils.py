@@ -1010,6 +1010,15 @@ _REGEX_BACKREF_OPS = frozenset(
 )
 _REGEX_SUBPATTERN_OP = getattr(_re_parser, "SUBPATTERN", None)
 _REGEX_BRANCH_OP = getattr(_re_parser, "BRANCH", None)
+_REGEX_ATOMIC_GROUP_OP = getattr(_re_parser, "ATOMIC_GROUP", None)
+_REGEX_AT_OP = getattr(_re_parser, "AT", None)
+_REGEX_LITERAL_OP = getattr(_re_parser, "LITERAL", None)
+_REGEX_NOT_LITERAL_OP = getattr(_re_parser, "NOT_LITERAL", None)
+_REGEX_ANY_OP = getattr(_re_parser, "ANY", None)
+_REGEX_IN_OP = getattr(_re_parser, "IN", None)
+_REGEX_NEGATE_OP = getattr(_re_parser, "NEGATE", None)
+_REGEX_RANGE_OP = getattr(_re_parser, "RANGE", None)
+_REGEX_CATEGORY_OP = getattr(_re_parser, "CATEGORY", None)
 _REGEX_ASSERT_OPS = frozenset(
     op
     for op in (
@@ -1020,49 +1029,229 @@ _REGEX_ASSERT_OPS = frozenset(
 )
 _REGEX_MAXREPEAT = getattr(_re_parser, "MAXREPEAT", 2**32 - 1)
 
+_ASCII_DIGITS = frozenset(range(ord("0"), ord("9") + 1))
+_ASCII_SPACE = frozenset(ord(c) for c in " \t\n\r\f\v")
+_ASCII_WORD = frozenset(
+    ord(c)
+    for c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
+_REGEX_CATEGORY_CHARSETS: dict[Any, tuple[bool, frozenset[int]]] = {
+    k: v
+    for k, v in (
+        (getattr(_re_parser, "CATEGORY_DIGIT", None), (False, _ASCII_DIGITS)),
+        (getattr(_re_parser, "CATEGORY_NOT_DIGIT", None), (True, _ASCII_DIGITS)),
+        (getattr(_re_parser, "CATEGORY_SPACE", None), (False, _ASCII_SPACE)),
+        (getattr(_re_parser, "CATEGORY_NOT_SPACE", None), (True, _ASCII_SPACE)),
+        (getattr(_re_parser, "CATEGORY_WORD", None), (False, _ASCII_WORD)),
+        (getattr(_re_parser, "CATEGORY_NOT_WORD", None), (True, _ASCII_WORD)),
+    )
+    if k is not None
+}
+
+_RegexCharset = tuple[bool, frozenset[int]] | None
+
+
+def _expand_ascii_case(code: int, ignorecase: bool) -> set[int] | None:
+    if code > 127:
+        return None
+    if ignorecase:
+        ch = chr(code)
+        return {ord(ch.lower()), ord(ch.upper())}
+    return {code}
+
+
+def _atom_charset(op: Any, av: Any, flags: int) -> _RegexCharset:
+    """Return (negated, ascii_codes) for a single-char AST atom, or None if universal/unknown."""
+    ignorecase = bool(flags & re.IGNORECASE)
+    if op == _REGEX_LITERAL_OP:
+        chars = _expand_ascii_case(av, ignorecase)
+        return (False, frozenset(chars)) if chars is not None else None
+    if op == _REGEX_NOT_LITERAL_OP:
+        chars = _expand_ascii_case(av, ignorecase)
+        return (True, frozenset(chars)) if chars is not None else None
+    if op == _REGEX_ANY_OP:
+        if flags & re.DOTALL:
+            return None
+        return (True, frozenset({ord("\n")}))
+    if op == _REGEX_IN_OP:
+        items = list(av)
+        negated = bool(items and items[0][0] == _REGEX_NEGATE_OP)
+        if negated:
+            items = items[1:]
+        chars: set[int] = set()
+        for item_op, item_av in items:
+            if item_op == _REGEX_LITERAL_OP:
+                expanded = _expand_ascii_case(item_av, ignorecase)
+                if expanded is None:
+                    return None
+                chars.update(expanded)
+            elif item_op == _REGEX_RANGE_OP:
+                lo, hi = item_av
+                if hi > 127 or hi - lo > 128:
+                    return None
+                for c in range(lo, hi + 1):
+                    expanded = _expand_ascii_case(c, ignorecase)
+                    if expanded is None:
+                        return None
+                    chars.update(expanded)
+            elif item_op == _REGEX_CATEGORY_OP:
+                cat = _REGEX_CATEGORY_CHARSETS.get(item_av)
+                if cat is None or cat[0]:
+                    return None
+                chars.update(cat[1])
+            else:
+                return None
+        return (negated, frozenset(chars))
+    return None
+
+
+def _charsets_overlap(a: _RegexCharset, b: _RegexCharset) -> bool:
+    """Conservatively return True if two regex charsets may match a common character."""
+    if a is None or b is None:
+        return True
+    neg_a, set_a = a
+    neg_b, set_b = b
+    if not neg_a and not neg_b:
+        return bool(set_a & set_b)
+    if neg_a and neg_b:
+        return True
+    if neg_a and not neg_b:
+        return not set_b.issubset(set_a)
+    return not set_a.issubset(set_b)
+
+
+def _subpattern_charset(nodes: Any, flags: int) -> _RegexCharset:
+    """Return a conservative union charset for all characters a subpattern may consume."""
+    combined_pos: set[int] = set()
+    saw_atom = False
+    for op, av in nodes:
+        if op == _REGEX_AT_OP or op in _REGEX_ASSERT_OPS:
+            continue
+        if op == _REGEX_SUBPATTERN_OP:
+            sub_flags = (flags | av[1]) & ~av[2]
+            sub_cs = _subpattern_charset(av[3], sub_flags)
+        elif op == _REGEX_ATOMIC_GROUP_OP:
+            sub_cs = _subpattern_charset(av, flags)
+        elif op == _REGEX_BRANCH_OP:
+            sub_pos: set[int] = set()
+            for branch in av[1]:
+                b_cs = _subpattern_charset(branch, flags)
+                if b_cs is None or b_cs[0]:
+                    return None
+                sub_pos.update(b_cs[1])
+            sub_cs = (False, frozenset(sub_pos)) if sub_pos else None
+        elif op in (
+            _REGEX_LITERAL_OP,
+            _REGEX_NOT_LITERAL_OP,
+            _REGEX_ANY_OP,
+            _REGEX_IN_OP,
+        ):
+            sub_cs = _atom_charset(op, av, flags)
+        else:
+            return None
+
+        if sub_cs is None:
+            return None
+        if sub_cs[0]:
+            if saw_atom:
+                return None
+            # Single negated atom is exact if no other atoms follow
+            if len(nodes) == 1:
+                return sub_cs
+            return None
+        combined_pos.update(sub_cs[1])
+        saw_atom = True
+    return (False, frozenset(combined_pos)) if saw_atom else None
+
 
 def _validate_regex_ast(
     nodes: Any,
     *,
     in_quantifier: bool = False,
-    in_unbounded_quantifier: bool = False,
-) -> None:
+    in_multi_quantifier: bool = False,
+    flags: int = 0,
+    active_repeats: set[_RegexCharset] | None = None,
+) -> set[_RegexCharset]:
+    active: set[_RegexCharset] = (
+        set() if active_repeats is None else set(active_repeats)
+    )
     for op, av in nodes:
         if op in _REGEX_BACKREF_OPS:
             raise ValueError("Unsafe regex: backreferences are not allowed")
         if op in _REGEX_REPEAT_OPS:
-            _min_r, max_r, subpattern = av
+            min_r, max_r, subpattern = av
             if in_quantifier:
                 raise ValueError("Unsafe regex: nested quantifiers are not allowed")
-            is_unbounded = max_r == _REGEX_MAXREPEAT or max_r > 10
+            is_multi = max_r == _REGEX_MAXREPEAT or max_r > 1
+            is_variable = max_r == _REGEX_MAXREPEAT or max_r > min_r
             _validate_regex_ast(
                 subpattern,
                 in_quantifier=True,
-                in_unbounded_quantifier=is_unbounded,
+                in_multi_quantifier=is_multi,
+                flags=flags,
             )
+            cs = _subpattern_charset(subpattern, flags)
+            if is_variable:
+                if any(_charsets_overlap(prev, cs) for prev in active):
+                    raise ValueError(
+                        "Unsafe regex: chained overlapping quantifiers are not allowed"
+                    )
+            if min_r > 0:
+                active = {prev for prev in active if _charsets_overlap(prev, cs)}
+            if is_variable:
+                active.add(cs)
         elif op == _REGEX_SUBPATTERN_OP:
-            _validate_regex_ast(
+            sub_flags = (flags | av[1]) & ~av[2]
+            active = _validate_regex_ast(
                 av[3],
                 in_quantifier=in_quantifier,
-                in_unbounded_quantifier=in_unbounded_quantifier,
+                in_multi_quantifier=in_multi_quantifier,
+                flags=sub_flags,
+                active_repeats=active,
+            )
+        elif op == _REGEX_ATOMIC_GROUP_OP:
+            active = _validate_regex_ast(
+                av,
+                in_quantifier=in_quantifier,
+                in_multi_quantifier=in_multi_quantifier,
+                flags=flags,
+                active_repeats=active,
             )
         elif op == _REGEX_BRANCH_OP:
-            if in_unbounded_quantifier:
+            if in_multi_quantifier:
                 raise ValueError(
-                    "Unsafe regex: alternation inside unbounded quantifier is not allowed"
+                    "Unsafe regex: alternation inside quantifier is not allowed"
                 )
+            merged_active: set[_RegexCharset] = set()
             for branch in av[1]:
-                _validate_regex_ast(
+                branch_active = _validate_regex_ast(
                     branch,
                     in_quantifier=in_quantifier,
-                    in_unbounded_quantifier=in_unbounded_quantifier,
+                    in_multi_quantifier=in_multi_quantifier,
+                    flags=flags,
+                    active_repeats=active,
                 )
+                merged_active.update(branch_active)
+            active = merged_active
         elif op in _REGEX_ASSERT_OPS:
             _validate_regex_ast(
                 av[1],
                 in_quantifier=in_quantifier,
-                in_unbounded_quantifier=in_unbounded_quantifier,
+                in_multi_quantifier=in_multi_quantifier,
+                flags=flags,
             )
+        elif op == _REGEX_AT_OP:
+            continue
+        elif op in (
+            _REGEX_LITERAL_OP,
+            _REGEX_NOT_LITERAL_OP,
+            _REGEX_ANY_OP,
+            _REGEX_IN_OP,
+        ):
+            if active:
+                atom_cs = _atom_charset(op, av, flags)
+                active = {prev for prev in active if _charsets_overlap(prev, atom_cs)}
+    return active
 
 
 def compile_safe_regex(
@@ -1078,7 +1267,8 @@ def compile_safe_regex(
             f"Regex pattern exceeds maximum length of {max_length} characters"
         )
     parsed = _re_parser.parse(pattern, flags)
-    _validate_regex_ast(parsed)
+    effective_flags = flags | getattr(getattr(parsed, "state", None), "flags", 0)
+    _validate_regex_ast(parsed, flags=effective_flags)
     return re.compile(pattern, flags)
 
 

@@ -264,6 +264,52 @@ class HttpConfigSecurityHardeningTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 403)
 
+                # Non-ASCII CSRF token returns 403 cleanly (no TypeError crash)
+                status, _, _ = srv.request(
+                    "POST",
+                    "/config",
+                    body="csrf_token=%C3%A9&cors_policy=local",
+                    headers={
+                        "Origin": f"http://127.0.0.1:{srv.port}",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                self.assertEqual(status, 403)
+
+                # Duplicate Origin headers are rejected with 403
+                conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+                try:
+                    raw_body = urlencode({"csrf_token": csrf, "cors_policy": "local"}).encode("utf-8")
+                    conn.putrequest("POST", "/config", skip_host=True)
+                    conn.putheader("Host", f"127.0.0.1:{srv.port}")
+                    conn.putheader("Origin", f"http://127.0.0.1:{srv.port}")
+                    conn.putheader("Origin", "http://evil.example")
+                    conn.putheader("Content-Type", "application/x-www-form-urlencoded")
+                    conn.putheader("Content-Length", str(len(raw_body)))
+                    conn.endheaders(raw_body)
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 403)
+                finally:
+                    conn.close()
+
+                # Duplicate Referer headers (without Origin) are rejected with 403
+                conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
+                try:
+                    raw_body = urlencode({"csrf_token": csrf, "cors_policy": "local"}).encode("utf-8")
+                    conn.putrequest("POST", "/config", skip_host=True)
+                    conn.putheader("Host", f"127.0.0.1:{srv.port}")
+                    conn.putheader("Referer", f"http://127.0.0.1:{srv.port}/config.html")
+                    conn.putheader("Referer", "http://evil.example/")
+                    conn.putheader("Content-Type", "application/x-www-form-urlencoded")
+                    conn.putheader("Content-Length", str(len(raw_body)))
+                    conn.endheaders(raw_body)
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 403)
+                finally:
+                    conn.close()
+
                 # Invalid cors_policy returns 400 and is not persisted
                 status, _, _ = srv.request(
                     "POST",
@@ -281,6 +327,41 @@ class HttpConfigSecurityHardeningTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 400)
                 self.assertNotIn("cors_policy", store)
+
+                # CRLF header injection and non-latin-1 in cors_policy return 400 without reflection or crash
+                for bad_policy_body in (
+                    f"csrf_token={csrf}&cors_policy=x%0D%0ASet-Cookie:%20evil=1",
+                    f"csrf_token={csrf}&cors_policy=%E2%98%83",
+                ):
+                    status, resp_headers, resp_body = srv.request(
+                        "POST",
+                        "/config",
+                        body=bad_policy_body,
+                        headers={
+                            "Origin": f"http://127.0.0.1:{srv.port}",
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        },
+                    )
+                    self.assertEqual(status, 400)
+                    lower_headers = {k.lower(): v for k, v in resp_headers.items()}
+                    self.assertNotIn("set-cookie", lower_headers)
+                    self.assertNotIn("evil=1", resp_body)
+
+                # Concurrent _get_csrf_token calls on a fresh server object agree on one token
+                fresh_server = types.SimpleNamespace()
+                tokens: list[str] = []
+                barrier = threading.Barrier(8)
+
+                def _worker():
+                    barrier.wait()
+                    tokens.append(http_mod._get_csrf_token(fresh_server))
+
+                threads = [threading.Thread(target=_worker) for _ in range(8)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5)
+                self.assertEqual(len(set(tokens)), 1)
 
                 # Switching to direct mode works, and subsequent same-origin /config POST still works
                 status, _, _ = srv.request(
@@ -458,15 +539,18 @@ class IdbSaveConfinementTests(unittest.TestCase):
                 api_core = importlib.import_module("ida_pro_mcp.ida_mcp.api_core")
                 rpc_mod = importlib.import_module("ida_pro_mcp.ida_mcp.rpc")
 
-                # Reject outside path, traversal, symlink, directory, non-IDB ext, null byte
+                # Reject outside path, traversal, symlink (including trailing slash), directory, non-IDB ext, null byte, Windows ADS
                 bad_paths = [
                     str(outside_canary),
                     str(outside_i64),
                     "../outside_dir/escape.i64",
                     str(symlink_escape),
+                    str(symlink_escape) + "/",
                     str(idb_dir),
                     "notes.txt",
                     "bad\x00name.i64",
+                    "backup.i64:stream",
+                    "notes.txt:hidden.i64",
                 ]
                 for bad in bad_paths:
                     with self.subTest(path=bad):
@@ -557,15 +641,44 @@ class SafeRegexAndDeadlineTests(unittest.TestCase):
             api_core = importlib.import_module("ida_pro_mcp.ida_mcp.api_core")
             rpc_mod = importlib.import_module("ida_pro_mcp.ida_mcp.rpc")
 
-            # Unsafe patterns rejected by compile_safe_regex
-            for bad in ("(a+)+$", "(a*)*", "(a+){2,}", r"(a)\1", "(a|ab)+", "a" * 600):
+            # Unsafe patterns rejected by compile_safe_regex (exponential & polynomial ReDoS)
+            for bad in (
+                "(a+)+$",
+                "(a*)*",
+                "(a+){2,}",
+                r"(a)\1",
+                "(a|ab)+",
+                "(a|a){10}(a|a){10}(a|a){10}X",
+                "(a|ab){2}",
+                ".*.*.*.*.*.*X",
+                ".*a.*a.*X",
+                "a+a+X",
+                r"\w+\w+X",
+                "a{0,10}a{0,10}X",
+                "a+b*a+X",
+                "(a+)(a+)X",
+                r"[\s\S]*[\s\S]*X",
+                "a?a?a?",
+                "a" * 600,
+            ):
                 with self.subTest(pattern=bad):
                     with self.assertRaises(ValueError):
                         utils.compile_safe_regex(bad)
 
-            # Valid regexes still work
-            rx = utils.compile_safe_regex(r"^(?:sub|func)_[0-9a-f]+$", re.IGNORECASE)
-            self.assertIsNotNone(rx.search("sub_401000"))
+            # Valid regexes (including disjoint multi-quantifier & optional alternation) still work
+            for good, sample in (
+                (r"^(?:sub|func)_[0-9a-f]+$", "sub_401000"),
+                (r"(?:foo|bar)?_baz", "foo_baz"),
+                (r"\d+\.\d+\.\d+\.\d+", "127.0.0.1"),
+                (r"https?://[^/\s]+/[^\s]*", "https://example.com/a/b"),
+                (r"[A-Za-z_][A-Za-z0-9_]*\([^)]*\)", "main(argc, argv)"),
+                (r".*", "anything"),
+                (r"foo.*bar", "foo123bar"),
+                (r"a{4}a{4}", "aaaaaaaa"),
+            ):
+                with self.subTest(valid_pattern=good):
+                    rx = utils.compile_safe_regex(good, re.IGNORECASE)
+                    self.assertIsNotNone(rx.search(sample))
 
             # compile_pattern_matcher rejects unsafe regex & overlong glob
             with self.assertRaises(ValueError):

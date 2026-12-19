@@ -1335,18 +1335,23 @@ def _validate_idb_save_path(raw_path: str, current_idb: str) -> tuple[str | None
 
     idb_dir = os.path.realpath(os.path.dirname(os.path.abspath(current_idb)))
     candidate = raw_path if os.path.isabs(raw_path) else os.path.join(idb_dir, raw_path)
+    abs_candidate = os.path.abspath(candidate)
 
     # Reject symlinks directly on the target path before canonicalizing
-    if os.path.islink(candidate):
+    if os.path.islink(candidate) or os.path.islink(abs_candidate):
         return None, "Destination path cannot be a symlink"
 
     # Resolve parent directory and final target path canonically
-    parent_dir = os.path.dirname(os.path.abspath(candidate))
-    basename = os.path.basename(os.path.abspath(candidate))
+    parent_dir = os.path.dirname(abs_candidate)
+    basename = os.path.basename(abs_candidate)
     if not basename or basename in (".", ".."):
         return None, "Destination path must name a file"
+    if ":" in basename:
+        return None, "Destination filename cannot contain ':'"
 
     resolved_parent = os.path.realpath(parent_dir)
+    if os.path.islink(os.path.join(resolved_parent, basename)):
+        return None, "Destination path cannot be a symlink"
     resolved_target = os.path.realpath(os.path.join(resolved_parent, basename))
 
     try:

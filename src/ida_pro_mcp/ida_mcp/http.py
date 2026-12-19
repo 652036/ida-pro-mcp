@@ -149,13 +149,20 @@ def sync_tool_ceiling(registry: McpRpcRegistry) -> dict:
     return ORIGINAL_TOOLS
 
 
+_csrf_token_lock = threading.Lock()
+
+
 def _get_csrf_token(mcp_server) -> str:
     """Return (or lazily generate) the per-server cryptographic CSRF token."""
     token = getattr(mcp_server, "_csrf_token", None)
-    if not isinstance(token, str) or not token:
-        token = secrets.token_urlsafe(32)
-        setattr(mcp_server, "_csrf_token", token)
-    return token
+    if isinstance(token, str) and token:
+        return token
+    with _csrf_token_lock:
+        token = getattr(mcp_server, "_csrf_token", None)
+        if not isinstance(token, str) or not token:
+            token = secrets.token_urlsafe(32)
+            setattr(mcp_server, "_csrf_token", token)
+        return token
 
 
 def _normalize_origin_tuple(url: str) -> tuple[str, str, int] | None:
@@ -455,7 +462,11 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
             return False
 
         expected_origins = self._expected_config_origins()
-        origin = (self.headers.get("Origin") or "").strip()
+        origin_values = self.headers.get_all("Origin", [])
+        if len(origin_values) > 1:
+            self.send_error(403, "Invalid Origin")
+            return False
+        origin = (origin_values[0] if origin_values else "").strip()
         if origin:
             origin_tuple = _normalize_origin_tuple(origin)
             if origin_tuple is None or origin_tuple not in expected_origins:
@@ -463,7 +474,11 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
                 return False
             return True
 
-        referer = (self.headers.get("Referer") or "").strip()
+        referer_values = self.headers.get_all("Referer", [])
+        if len(referer_values) > 1:
+            self.send_error(403, "Invalid Referer")
+            return False
+        referer = (referer_values[0] if referer_values else "").strip()
         if referer:
             referer_tuple = _normalize_origin_tuple(referer)
             if referer_tuple is None or referer_tuple not in expected_origins:
@@ -927,17 +942,19 @@ input[type="submit"]:hover {
             self.send_error(400, "Invalid form encoding")
             return
 
-        # Validate CSRF token
+        # Validate CSRF token (encode as UTF-8 bytes so non-ASCII tokens return 403 cleanly)
         expected_csrf = _get_csrf_token(self.mcp_server)
         submitted_csrf = postvars.get("csrf_token", [""])[0]
-        if not submitted_csrf or not hmac.compare_digest(submitted_csrf, expected_csrf):
+        if not submitted_csrf or not hmac.compare_digest(
+            submitted_csrf.encode("utf-8"), expected_csrf.encode("utf-8")
+        ):
             self.send_error(403, "Invalid CSRF token")
             return
 
         # Validate CORS policy against explicit allowlist
         cors_policy = postvars.get("cors_policy", [DEFAULT_CORS_POLICY])[0]
         if cors_policy not in VALID_CORS_POLICIES:
-            self.send_error(400, f"Invalid CORS policy: {cors_policy}")
+            self.send_error(400, "Invalid CORS policy")
             return
         if not _save_and_publish_cors_policy(self.mcp_server, cors_policy):
             self.send_error(500, "Failed to save CORS policy")
