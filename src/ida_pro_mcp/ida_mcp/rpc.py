@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import threading
 from collections import OrderedDict
 from typing import Any, Optional
@@ -12,7 +13,11 @@ from .zeromcp import (
     format_tool_content_summary,
     get_current_request_external_base_url,
 )
-from .zeromcp.mcp import _LegacyDualPayload, _legacy_dual_payload_enabled
+from .zeromcp.mcp import (
+    _LegacyDualPayload,
+    _legacy_dual_payload_enabled,
+    _normalize_external_base_url,
+)
 
 MCP_UNSAFE: set[str] = set()
 MCP_EXTENSIONS: dict[str, set[str]] = {}  # group -> set of function names
@@ -153,13 +158,21 @@ def _truncate_value(value: Any, depth: int = 0) -> Any:
 
 
 def _build_download_meta(output_id: str, total_chars: int) -> dict:
-    download_url = f"{get_download_base_url()}/output/{output_id}.json"
+    base_url = (
+        _normalize_external_base_url(get_download_base_url())
+        or _DOWNLOAD_BASE_URL_DEFAULT
+    )
+    output_path = f".ida-mcp/{output_id}.json"
+    download_url = f"{base_url}/output/{output_id}.json"
     return {
         "output_truncated": True,
         "total_chars": total_chars,
         "output_id": output_id,
         "download_url": download_url,
-        "download_hint": f"Output truncated. Run: curl -o .ida-mcp/{output_id}.json {download_url}",
+        "download_hint": (
+            f"Output truncated. Run: curl -o {shlex.quote(output_path)} "
+            f"{shlex.quote(download_url)}"
+        ),
     }
 
 

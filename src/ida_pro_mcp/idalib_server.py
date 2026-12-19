@@ -16,7 +16,7 @@ from ida_pro_mcp.ida_mcp.api_core import (
     server_warmup,
 )
 from ida_pro_mcp.ida_mcp.discovery import register_instance, unregister_instance
-from ida_pro_mcp.ida_mcp.http import IdaMcpHttpRequestHandler
+from ida_pro_mcp.ida_mcp.http import IdaMcpHttpRequestHandler, sync_tool_ceiling
 from ida_pro_mcp.ida_mcp.mainthread import get_pump
 from ida_pro_mcp.ida_mcp.profile import apply_profile, load_profile
 from ida_pro_mcp.ida_mcp.rpc import (
@@ -312,6 +312,8 @@ def main():
             len(kept),
             len(IDB_MANAGEMENT_TOOLS),
         )
+
+    sync_tool_ceiling(MCP_SERVER.tools)
 
     from ida_pro_mcp.ida_mcp import trace
 

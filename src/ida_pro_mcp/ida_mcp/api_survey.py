@@ -11,7 +11,7 @@ from .rpc import tool
 from .sync import idasync, tool_timeout
 from . import compat
 from .api_core import _get_strings_cache
-from .utils import get_image_size
+from .utils import get_image_size, get_input_file_hashes
 
 
 class SurveyMetadata(TypedDict):
@@ -144,18 +144,7 @@ def _build_metadata() -> dict:
     size = hex(get_image_size())
     is_64 = compat.inf_is_64bit()
 
-    input_path = ida_nalt.get_input_file_path()
-    try:
-        md5_hash = hashlib.md5()
-        sha256_hash = hashlib.sha256()
-        with open(input_path, "rb") as f:
-            while chunk := f.read(1024 * 1024):
-                md5_hash.update(chunk)
-                sha256_hash.update(chunk)
-        md5 = md5_hash.hexdigest()
-        sha256 = sha256_hash.hexdigest()
-    except Exception:
-        md5 = sha256 = "unavailable"
+    hashes = get_input_file_hashes()
 
     return {
         "path": path,
@@ -163,8 +152,8 @@ def _build_metadata() -> dict:
         "arch": "64" if is_64 else "32",
         "base_address": base,
         "image_size": size,
-        "md5": md5,
-        "sha256": sha256,
+        "md5": hashes["md5"],
+        "sha256": hashes["sha256"],
     }
 
 

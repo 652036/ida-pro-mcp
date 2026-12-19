@@ -1,7 +1,10 @@
+import hmac
 import html
 import json
 import logging
 import re
+import secrets
+import sys
 import threading
 import ida_netnode
 from urllib.parse import urlparse, parse_qs
@@ -16,6 +19,10 @@ from .rpc import (
     MCP_SERVER,
     MCP_UNSAFE,
     get_cached_output,
+)
+from .zeromcp.mcp import (
+    _derive_external_base_url,
+    _host_header_allowed_for_bind,
 )
 
 
@@ -53,9 +60,17 @@ def config_json_set(key: str, value) -> bool:
 def handle_enabled_tools(registry: McpRpcRegistry, config_key: str):
     """Changed to registry to enable configured tools, returns original tools."""
     original_tools = registry.methods.copy()
+    if _TOOL_CEILING is not None:
+        original_tools = {
+            name: func
+            for name, func in original_tools.items()
+            if name in _TOOL_CEILING
+        }
     enabled_tools = config_json_get(
         config_key, {name: True for name in original_tools.keys()}
     )
+    if not isinstance(enabled_tools, dict):
+        enabled_tools = {name: True for name in original_tools.keys()}
     original_enabled_tools = enabled_tools.copy()
     new_tools = [name for name in original_tools if name not in enabled_tools]
 
@@ -77,6 +92,8 @@ def handle_enabled_tools(registry: McpRpcRegistry, config_key: str):
 
 
 DEFAULT_CORS_POLICY = "local"
+VALID_CORS_POLICIES = ("unrestricted", "local", "direct")
+_TOOL_CEILING: frozenset[str] | None = None
 
 
 def get_cors_policy(port: int) -> str:
@@ -89,10 +106,74 @@ def get_cors_policy(port: int) -> str:
         case "direct":
             return f"http://127.0.0.1:{port} http://localhost:{port}"
         case _:
-            return "*"
+            return f"http://127.0.0.1:{port} http://localhost:{port}"
 
 
 ORIGINAL_TOOLS = handle_enabled_tools(MCP_SERVER.tools, "enabled_tools")
+
+
+def _get_available_tools() -> dict:
+    """Return tools permitted by the startup ceiling."""
+    if _TOOL_CEILING is None:
+        return ORIGINAL_TOOLS
+    return {
+        name: func for name, func in ORIGINAL_TOOLS.items() if name in _TOOL_CEILING
+    }
+
+
+def restrict_available_tools(allowed_names: set[str] | frozenset[str]) -> dict:
+    """Permanently narrow the allowed tool ceiling for this server process."""
+    global ORIGINAL_TOOLS, _TOOL_CEILING
+    allowed = frozenset(allowed_names)
+    if _TOOL_CEILING is not None:
+        allowed = _TOOL_CEILING & allowed
+    _TOOL_CEILING = allowed
+    ORIGINAL_TOOLS = {
+        name: func for name, func in ORIGINAL_TOOLS.items() if name in allowed
+    }
+    return ORIGINAL_TOOLS
+
+
+def sync_tool_ceiling(registry: McpRpcRegistry) -> dict:
+    """Lock the HTTP config tool ceiling to the currently permitted registry methods."""
+    global ORIGINAL_TOOLS, _TOOL_CEILING
+    current_methods = registry.methods.copy()
+    if _TOOL_CEILING is not None:
+        allowed = _TOOL_CEILING & frozenset(current_methods.keys())
+    else:
+        allowed = frozenset(current_methods.keys())
+    _TOOL_CEILING = allowed
+    ORIGINAL_TOOLS = {
+        name: func for name, func in current_methods.items() if name in allowed
+    }
+    return ORIGINAL_TOOLS
+
+
+def _get_csrf_token(mcp_server) -> str:
+    """Return (or lazily generate) the per-server cryptographic CSRF token."""
+    token = getattr(mcp_server, "_csrf_token", None)
+    if not isinstance(token, str) or not token:
+        token = secrets.token_urlsafe(32)
+        setattr(mcp_server, "_csrf_token", token)
+    return token
+
+
+def _normalize_origin_tuple(url: str) -> tuple[str, str, int] | None:
+    """Return canonical (scheme, host_lower, port) for an HTTP(S) origin URL."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, parsed.hostname.lower(), port)
 
 _cors_policy_lock = threading.Lock()
 _cached_cors_policy: str | None = None
@@ -130,6 +211,11 @@ def _install_cors_idb_hook() -> None:
         class _CorsIdbHook(ida_idp.IDB_Hooks):
             def closebase(self, *args):
                 invalidate_cors_policy_cache()
+                utils_mod = sys.modules.get(f"{__package__}.utils")
+                if utils_mod is not None and hasattr(
+                    utils_mod, "invalidate_file_hash_cache"
+                ):
+                    utils_mod.invalidate_file_hash_cache()
                 return 0
 
         idb_hook = _CorsIdbHook()
@@ -161,6 +247,8 @@ def _apply_cors_policy_to_server(mcp_server, policy: str) -> None:
         case "local":
             mcp_server.cors_allowed_origins = mcp_server.cors_localhost
         case "direct":
+            mcp_server.cors_allowed_origins = None
+        case _:
             mcp_server.cors_allowed_origins = None
 
 
@@ -324,17 +412,65 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
     def server_port(self) -> int:
         return cast(HTTPServer, self.server).server_port
 
-    def _check_origin(self) -> bool:
-        """Validate Origin for config POST requests.
+    def _expected_config_origins(self) -> set[tuple[str, str, int]]:
+        """Return exact (scheme, host, port) origins matching this request target."""
+        expected: set[tuple[str, str, int]] = set()
+        host_header = (self.headers.get("Host") or "").strip()
+        if host_header:
+            for scheme in ("http", "https"):
+                norm = _normalize_origin_tuple(f"{scheme}://{host_header}")
+                if norm is not None:
+                    expected.add(norm)
+        client_host = (
+            self.client_address[0]
+            if getattr(self, "client_address", None)
+            else None
+        )
+        server_addr = getattr(self.server, "server_address", None)
+        bound_host = server_addr[0] if server_addr else None
+        bound_port = server_addr[1] if server_addr and len(server_addr) > 1 else None
+        derived = _derive_external_base_url(
+            self.headers,
+            bound_host=bound_host,
+            bound_port=bound_port,
+            client_host=client_host,
+        )
+        if derived:
+            norm = _normalize_origin_tuple(derived)
+            if norm is not None:
+                expected.add(norm)
+        return expected
 
-        Delegates to the zeromcp ``_check_api_request`` which already
-        handles non-loopback bindings (LAN) and respects the configured
-        CORS policy.  When the server is bound to 0.0.0.0 the Host
-        check passes for any client; the Origin check still enforces
-        the CORS policy so ``unrestricted`` is needed for browser-based
-        LAN config access.
-        """
-        return self._check_api_request()
+    def _check_origin(self) -> bool:
+        """Validate Host and exact same-origin headers for POST /config."""
+        host_values = self.headers.get_all("Host", [])
+        host_required = self.request_version not in ("HTTP/0.9", "HTTP/1.0")
+        if len(host_values) > 1 or (host_required and not host_values):
+            self.send_error(400, "Invalid Host")
+            return False
+
+        bound_host = self.server.server_address[0]
+        if host_values and not _host_header_allowed_for_bind(bound_host, host_values[0]):
+            self.send_error(403, "Invalid Host")
+            return False
+
+        expected_origins = self._expected_config_origins()
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            origin_tuple = _normalize_origin_tuple(origin)
+            if origin_tuple is None or origin_tuple not in expected_origins:
+                self.send_error(403, "Invalid Origin")
+                return False
+            return True
+
+        referer = (self.headers.get("Referer") or "").strip()
+        if referer:
+            referer_tuple = _normalize_origin_tuple(referer)
+            if referer_tuple is None or referer_tuple not in expected_origins:
+                self.send_error(403, "Invalid Referer")
+                return False
+
+        return True
 
     def _check_host(self) -> bool:
         """Validate Host header for config page access.
@@ -374,6 +510,9 @@ class IdaMcpHttpRequestHandler(McpHttpRequestHandler):
     def _handle_config_get(self):
         """Sends the configuration page with checkboxes."""
         cors_policy = config_json_get("cors_policy", DEFAULT_CORS_POLICY)
+
+        csrf_token = _get_csrf_token(self.mcp_server)
+        available_tools = _get_available_tools()
 
         body = """<!DOCTYPE html>
 <html lang="en">
@@ -671,7 +810,12 @@ input[type="submit"]:hover {
 <h1>IDA Pro MCP Config</h1>
 
 <form method="post" action="/config">
-
+"""
+        body += (
+            f'<input type="hidden" name="csrf_token" '
+            f'value="{html.escape(csrf_token)}">\n'
+        )
+        body += """
 <fieldset>
 <legend>API Access</legend>
 """
@@ -727,7 +871,7 @@ input[type="submit"]:hover {
             "</p>"
         )
         body += quick_select
-        for name, func in ORIGINAL_TOOLS.items():
+        for name, func in available_tools.items():
             description = (
                 (func.__doc__ or "No description").strip().splitlines()[0].strip()
             )
@@ -771,7 +915,7 @@ input[type="submit"]:hover {
         # Validate Content-Type
         content_type = self.headers.get("content-type", "").split(";")[0].strip()
         if content_type != "application/x-www-form-urlencoded":
-            self.send_error(400, f"Unsupported Content-Type: {content_type}")
+            self.send_error(400, "Unsupported Content-Type")
             return
 
         body = self._read_body()
@@ -783,21 +927,35 @@ input[type="submit"]:hover {
             self.send_error(400, "Invalid form encoding")
             return
 
-        # Update CORS policy (save + publish together on the IDA main thread)
+        # Validate CSRF token
+        expected_csrf = _get_csrf_token(self.mcp_server)
+        submitted_csrf = postvars.get("csrf_token", [""])[0]
+        if not submitted_csrf or not hmac.compare_digest(
+            submitted_csrf.encode("utf-8"),
+            expected_csrf.encode("utf-8"),
+        ):
+            self.send_error(403, "Invalid CSRF token")
+            return
+
+        # Validate CORS policy against explicit allowlist
         cors_policy = postvars.get("cors_policy", [DEFAULT_CORS_POLICY])[0]
+        if cors_policy not in VALID_CORS_POLICIES:
+            self.send_error(400, "Invalid CORS policy")
+            return
         if not _save_and_publish_cors_policy(self.mcp_server, cors_policy):
             self.send_error(500, "Failed to save CORS policy")
             return
 
-        # Update the server's tools
+        # Update the server's tools strictly within the startup ceiling
+        available_tools = _get_available_tools()
         if "apply_profile" in postvars:
             whitelist = parse_profile(postvars.get("profile_text", [""])[0])
-            enabled_tools = {name: name in whitelist for name in ORIGINAL_TOOLS.keys()}
+            enabled_tools = {name: name in whitelist for name in available_tools.keys()}
         else:
-            enabled_tools = {name: name in postvars for name in ORIGINAL_TOOLS.keys()}
+            enabled_tools = {name: name in postvars for name in available_tools.keys()}
         self.mcp_server.tools.methods = {
             name: func
-            for name, func in ORIGINAL_TOOLS.items()
+            for name, func in available_tools.items()
             if enabled_tools.get(name)
         }
         config_json_set("enabled_tools", enabled_tools)

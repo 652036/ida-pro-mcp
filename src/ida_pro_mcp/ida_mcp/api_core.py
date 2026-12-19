@@ -1,6 +1,7 @@
 """Core API Functions - IDB metadata and basic queries"""
 
 import logging
+import os
 import re
 import sys
 import time
@@ -34,7 +35,9 @@ from .utils import (
     Page,
     ImportQuery,
     compile_pattern_matcher,
+    compile_safe_regex,
     get_function,
+    invalidate_file_hash_cache,
     normalize_dict_list,
     normalize_list_input,
     parse_address,
@@ -170,6 +173,7 @@ def invalidate_strings_cache():
     """Clear the strings cache (call after IDB changes)."""
     global _strings_cache
     _strings_cache = None
+    invalidate_file_hash_cache()
     http_mod = sys.modules.get(f"{__package__}.http")
     if http_mod is not None and hasattr(http_mod, "invalidate_cors_policy_cache"):
         http_mod.invalidate_cors_policy_cache()
@@ -563,6 +567,21 @@ def lookup_funcs(
     return results
 
 
+_DEFAULT_MAX_INT_CONVERT_BYTES = 1024
+_DEFAULT_MAX_INT_CONVERT_ITEMS = 256
+
+
+def _get_int_convert_limit(env_name: str, default: int) -> int:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 @tool
 def int_convert(
     inputs: Annotated[
@@ -572,11 +591,58 @@ def int_convert(
 ) -> list[IntConvertResult]:
     """Convert numbers to different formats"""
     inputs = normalize_dict_list(inputs, lambda s: {"text": s, "size": 64})
+    max_bytes = _get_int_convert_limit(
+        "IDA_MCP_MAX_INT_CONVERT_BYTES", _DEFAULT_MAX_INT_CONVERT_BYTES
+    )
+    max_items = _get_int_convert_limit(
+        "IDA_MCP_MAX_INT_CONVERT_ITEMS", _DEFAULT_MAX_INT_CONVERT_ITEMS
+    )
+    max_text_len = 2 * max_bytes + 16
+
+    if len(inputs) > max_items:
+        return [
+            {
+                "input": "",
+                "result": None,
+                "error": f"Too many inputs: {len(inputs)} exceeds maximum of {max_items}",
+            }
+        ]
 
     results = []
     for item in inputs:
-        text = item.get("text", "")
+        raw_text = item.get("text", "")
+        text = raw_text if isinstance(raw_text, str) else str(raw_text)
         size = item.get("size")
+
+        if len(text.strip()) > max_text_len:
+            results.append(
+                {
+                    "input": text[:64] + ("..." if len(text) > 64 else ""),
+                    "result": None,
+                    "error": f"Input length exceeds maximum of {max_text_len} characters",
+                }
+            )
+            continue
+
+        if size is not None:
+            if isinstance(size, bool) or not isinstance(size, int):
+                results.append(
+                    {
+                        "input": text,
+                        "result": None,
+                        "error": f"Invalid size: {size!r} (must be a non-negative integer)",
+                    }
+                )
+                continue
+            if size < 0 or size > max_bytes:
+                results.append(
+                    {
+                        "input": text,
+                        "result": None,
+                        "error": f"Size {size} out of bounds (must be between 0 and {max_bytes} bytes)",
+                    }
+                )
+                continue
 
         try:
             value = int(text, 0)
@@ -587,13 +653,17 @@ def int_convert(
             continue
 
         if not size:
-            size = 0
-            n = abs(value)
-            while n:
-                size += 1
-                n >>= 1
-            size += 7
-            size //= 8
+            # O(1) signed two's-complement byte width; value == 0 needs at least 1 byte.
+            size = max(1, ((value + (value < 0)).bit_length() + 8) // 8)
+            if size > max_bytes:
+                results.append(
+                    {
+                        "input": text,
+                        "result": None,
+                        "error": f"Auto-computed size {size} exceeds maximum of {max_bytes} bytes",
+                    }
+                )
+                continue
 
         try:
             bytes_data = value.to_bytes(size, "little", signed=True)
@@ -667,7 +737,10 @@ def list_funcs(
                 has_more = True
                 break
         else:
-            matcher = compile_pattern_matcher(filter_pattern)
+            try:
+                matcher = compile_pattern_matcher(filter_pattern)
+            except (re.error, ValueError):
+                return [{"data": [], "next_offset": None}]
             for addr in idautils.Functions():
                 fn = get_function(addr)
                 if not matcher(str(fn.get("name") or "")):
@@ -809,8 +882,8 @@ def func_query(
         compiled_regex = None
         if name_regex:
             try:
-                compiled_regex = re.compile(name_regex)
-            except re.error:
+                compiled_regex = compile_safe_regex(name_regex)
+            except (re.error, ValueError):
                 results.append(paginate([], offset, count))
                 continue
 
@@ -828,7 +901,11 @@ def func_query(
 
         name_filter = query.get("filter", "")
         if name_filter:
-            name_matcher = compile_pattern_matcher(name_filter)
+            try:
+                name_matcher = compile_pattern_matcher(name_filter)
+            except (re.error, ValueError):
+                results.append(paginate([], offset, count))
+                continue
             candidates = [
                 (ea, sz) for ea, sz in candidates if name_matcher(get_name(ea))
             ]
@@ -1040,14 +1117,24 @@ def entity_query(
         primary_key = _primary_text_key(kind)
         filter_pattern = str(query.get("filter", "") or "")
         if filter_pattern:
-            rows = pattern_filter(rows, filter_pattern, primary_key)
+            try:
+                rows = pattern_filter(rows, filter_pattern, primary_key)
+            except (re.error, ValueError):
+                rows = []
 
         regex = str(query.get("regex", "") or "")
         if regex:
             try:
-                compiled = re.compile(regex)
-                rows = [row for row in rows if compiled.search(str(row.get(primary_key, "")))]
-            except re.error:
+                compiled = compile_safe_regex(regex)
+                deadline = get_tool_deadline()
+                matched_rows: list[dict] = []
+                for idx, row in enumerate(rows):
+                    if deadline is not None and (idx & 0x3FF) == 0 and time.monotonic() >= deadline:
+                        break
+                    if compiled.search(str(row.get(primary_key, ""))):
+                        matched_rows.append(row)
+                rows = matched_rows
+            except (re.error, ValueError):
                 rows = []
 
         module_filter = str(query.get("module", "") or "")
@@ -1235,6 +1322,53 @@ def imports_query(
     return results
 
 
+_ALLOWED_IDB_EXTENSIONS = frozenset({".i64", ".idb"})
+
+
+def _validate_idb_save_path(raw_path: str, current_idb: str) -> tuple[str | None, str | None]:
+    """Confine an explicit idb_save destination to a canonical .i64/.idb inside the active IDB dir."""
+    if "\x00" in raw_path:
+        return None, "Invalid destination path: null byte not allowed"
+
+    if not current_idb:
+        return None, "Could not resolve active IDB directory"
+
+    idb_dir = os.path.realpath(os.path.dirname(os.path.abspath(current_idb)))
+    candidate = raw_path if os.path.isabs(raw_path) else os.path.join(idb_dir, raw_path)
+
+    # Reject symlinks directly on the target path before canonicalizing
+    if os.path.islink(candidate):
+        return None, "Destination path cannot be a symlink"
+
+    # Resolve parent directory and final target path canonically
+    parent_dir = os.path.dirname(os.path.abspath(candidate))
+    basename = os.path.basename(os.path.abspath(candidate))
+    if not basename or basename in (".", ".."):
+        return None, "Destination path must name a file"
+
+    resolved_parent = os.path.realpath(parent_dir)
+    resolved_target = os.path.realpath(os.path.join(resolved_parent, basename))
+
+    try:
+        common = os.path.commonpath([resolved_target, idb_dir])
+    except ValueError:
+        return None, "Destination path escapes the active IDB directory"
+
+    if os.path.normcase(common) != os.path.normcase(idb_dir):
+        return None, "Destination path escapes the active IDB directory"
+
+    if os.path.normcase(resolved_target) == os.path.normcase(idb_dir) or os.path.isdir(
+        resolved_target
+    ):
+        return None, "Destination path cannot be a directory"
+
+    _, ext = os.path.splitext(resolved_target)
+    if ext.lower() not in _ALLOWED_IDB_EXTENSIONS:
+        return None, "Destination path must have a .i64 or .idb extension"
+
+    return resolved_target, None
+
+
 @tool
 @idasync
 def idb_save(
@@ -1251,17 +1385,26 @@ def idb_save(
     from .rpc import ToolErrorResult
 
     try:
-        save_path = path.strip() if path else ""
+        raw_path = path.strip() if path else ""
         current = ida_loader.get_path(ida_loader.PATH_TYPE_IDB)
-        if not save_path:
+        if not raw_path:
             save_path = current
-        if not save_path:
-            return ToolErrorResult({"ok": False, "path": None, "error": "Could not resolve IDB path"})
-
-        if save_path != current:
-            ok = bool(ida_loader.save_database(save_path, ida_loader.DBFL_COMP))
-        else:
+            if not save_path:
+                return ToolErrorResult(
+                    {"ok": False, "path": None, "error": "Could not resolve IDB path"}
+                )
             ok = bool(ida_loader.save_database(None, 0))
+        else:
+            save_path, err = _validate_idb_save_path(raw_path, current)
+            if err is not None or not save_path:
+                return ToolErrorResult(
+                    {"ok": False, "path": None, "error": err or "Invalid destination path"}
+                )
+            current_real = os.path.realpath(current) if current else ""
+            if os.path.normcase(save_path) != os.path.normcase(current_real):
+                ok = bool(ida_loader.save_database(save_path, ida_loader.DBFL_COMP))
+            else:
+                ok = bool(ida_loader.save_database(None, 0))
 
         result: dict = {"ok": ok, "path": save_path}
         if not ok:
@@ -1287,8 +1430,8 @@ def find_regex(
 
     matches = []
     try:
-        regex = re.compile(pattern, re.IGNORECASE)
-    except re.error as e:
+        regex = compile_safe_regex(pattern, re.IGNORECASE)
+    except (re.error, ValueError) as e:
         return ToolErrorResult({
             "n": 0,
             "matches": [],
@@ -1296,10 +1439,14 @@ def find_regex(
             "error": f"Invalid regex: {e}",
         })
     strings = _get_strings_cache()
+    deadline = get_tool_deadline()
 
     skipped = 0
     more = False
-    for ea, text in strings:
+    for idx, (ea, text) in enumerate(strings):
+        if deadline is not None and (idx & 0x3FF) == 0 and time.monotonic() >= deadline:
+            more = True
+            break
         if regex.search(text):
             if skipped < offset:
                 skipped += 1
@@ -1433,8 +1580,8 @@ def search_text(
     if regex:
         try:
             flags = 0 if case_sensitive else re.IGNORECASE
-            rx = re.compile(pattern, flags)
-        except re.error as e:
+            rx = compile_safe_regex(pattern, flags)
+        except (re.error, ValueError) as e:
             return ToolErrorResult({"n": 0, "hits": [], "cursor": {"done": True}, "error": f"invalid regex: {e}"})
         matcher = lambda s: bool(rx.search(s))
     elif case_sensitive:

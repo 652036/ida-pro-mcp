@@ -40,6 +40,7 @@ from .utils import (
     get_callees,
     extract_function_strings,
     extract_function_constants,
+    scan_function_body,
     Argument,
     DisassemblyFunction,
     Ref,
@@ -648,19 +649,6 @@ def _limit_items(items: list, limit: int) -> tuple[list, bool]:
     if len(items) <= limit:
         return items, False
     return items[:limit], True
-
-
-def _disasm_lines_limited(func: ida_funcs.func_t, max_insns: int) -> tuple[list[str], bool]:
-    lines: list[str] = []
-    truncated = False
-    for item_ea in idautils.FuncItems(func.start_ea):
-        if len(lines) >= max_insns:
-            truncated = True
-            break
-        line = ida_lines.generate_disasm_line(item_ea, 0)
-        instruction = ida_lines.tag_remove(line) if line else ""
-        lines.append(f"{item_ea:x}  {compact_whitespace(instruction)}")
-    return lines, truncated
 
 
 def _collect_basic_blocks_limited(
@@ -1347,12 +1335,29 @@ def analyze_batch(
                 if code is None:
                     analysis["decompile_error"] = err or "Decompilation failed"
 
-            if include_disasm:
-                lines, disasm_truncated = _disasm_lines_limited(fn, max_disasm_insns)
+            scan: dict[str, Any] | None = None
+            if (
+                include_disasm
+                or include_callees
+                or include_strings
+                or include_constants
+            ):
+                scan = scan_function_body(
+                    fn.start_ea,
+                    func=fn,
+                    include_disasm_lines=include_disasm,
+                    max_disasm_lines=max_disasm_insns,
+                    include_callees=include_callees,
+                    include_strings=include_strings,
+                    include_constants=include_constants,
+                )
+
+            if include_disasm and scan is not None:
+                lines = scan["disasm_lines"]
                 analysis["disasm"] = {
                     "lines": lines,
                     "instruction_count": len(lines),
-                    "truncated": disasm_truncated,
+                    "truncated": scan["disasm_truncated"],
                 }
 
             if include_xrefs:
@@ -1380,22 +1385,22 @@ def analyze_batch(
                     max_callers > 0 and len(callers) >= max_callers
                 )
 
-            if include_callees:
-                all_callees = get_callees(hex(fn.start_ea))
+            if include_callees and scan is not None:
+                all_callees = scan["callees"]
                 limited_callees, callees_truncated = _limit_items(all_callees, max_callees)
                 analysis["callee_count"] = len(all_callees)
                 analysis["callees"] = limited_callees
                 analysis["callees_truncated"] = callees_truncated
 
-            if include_strings:
-                all_strings = extract_function_strings(fn.start_ea)
+            if include_strings and scan is not None:
+                all_strings = scan["strings"]
                 limited_strings, strings_truncated = _limit_items(all_strings, max_strings)
                 analysis["string_ref_count"] = len(all_strings)
                 analysis["strings"] = limited_strings
                 analysis["strings_truncated"] = strings_truncated
 
-            if include_constants:
-                all_constants = extract_function_constants(fn.start_ea)
+            if include_constants and scan is not None:
+                all_constants = scan["constants"]
                 limited_constants, constants_truncated = _limit_items(
                     all_constants, max_constants
                 )
