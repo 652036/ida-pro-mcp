@@ -93,10 +93,13 @@ def test_resource_selection():
 
 @test()
 def test_resource_types_non_empty():
-    """types_resource returns at least one local type."""
+    """types_resource returns bounded local types with truncation metadata."""
     result = types_resource()
-    assert_is_list(result, min_length=1)
-    for item in result:
+    assert isinstance(result, dict)
+    assert_is_list(result["types"], min_length=1)
+    assert result["total"] >= len(result["types"])
+    assert isinstance(result["truncated"], bool)
+    for item in result["types"]:
         assert item["ordinal"] > 0
         assert_non_empty(item["name"])
         assert_non_empty(item["type"])
@@ -104,10 +107,13 @@ def test_resource_types_non_empty():
 
 @test()
 def test_resource_structs_non_empty():
-    """structs_resource returns at least one structure."""
+    """structs_resource returns bounded structures with truncation metadata."""
     result = structs_resource()
-    assert_is_list(result, min_length=1)
-    for item in result:
+    assert isinstance(result, dict)
+    assert_is_list(result["structs"], min_length=1)
+    assert result["total"] >= len(result["structs"])
+    assert isinstance(result["truncated"], bool)
+    for item in result["structs"]:
         assert_non_empty(item["name"])
         assert_valid_address(item["size"])
         assert isinstance(item["is_union"], bool)
@@ -116,14 +122,18 @@ def test_resource_structs_non_empty():
 @test()
 def test_resource_struct_name_known_struct():
     """struct_name_resource round-trips a real structure name returned by structs_resource."""
-    structs = structs_resource()
+    structs_res = structs_resource()
+    structs = structs_res["structs"]
     assert_is_list(structs, min_length=1)
 
     target = None
     result = None
     for item in structs[:100]:
-        candidate = struct_name_resource(item["name"])
-        if candidate.get("error") is None and candidate.get("members"):
+        try:
+            candidate = struct_name_resource(item["name"])
+        except IDAError:
+            continue
+        if candidate.get("members"):
             target = item
             result = candidate
             break
@@ -131,7 +141,6 @@ def test_resource_struct_name_known_struct():
     if result is None:
         skip_test("no populated structure definition available in this IDB")
 
-    assert result.get("error") is None
     assert result["name"] == target["name"]
     assert result["size"] == target["size"]
     assert_is_list(result["members"], min_length=1)
@@ -143,9 +152,13 @@ def test_resource_struct_name_known_struct():
 
 @test()
 def test_resource_struct_name_not_found():
-    """struct_name_resource reports a missing structure deterministically."""
-    result = struct_name_resource("NonExistentStruct12345")
-    assert "Structure not found" in result["error"]
+    """struct_name_resource raises IDAError for a missing structure."""
+    try:
+        struct_name_resource("NonExistentStruct12345")
+    except IDAError as e:
+        assert "Structure not found" in str(e)
+    else:
+        raise AssertionError("Expected IDAError for missing structure")
 
 
 @test(binary="crackme03.elf")

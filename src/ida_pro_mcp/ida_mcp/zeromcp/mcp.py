@@ -1139,9 +1139,19 @@ class McpServer:
                 setattr(self._protocol_version, "data", proto_version)
             try:
                 response = self.registry.dispatch(req)
-            except Exception:
+            except Exception as e:
                 logger.exception("[MCP] Unhandled stdio dispatch error")
-                return
+                if isinstance(req, dict) and "id" in req:
+                    response = {
+                        "jsonrpc": "2.0",
+                        "error": {
+                            "code": -32603,
+                            "message": f"Internal error: {e}",
+                        },
+                        "id": req["id"],
+                    }
+                else:
+                    return
             finally:
                 setattr(self._transport_session_id, "data", None)
                 setattr(self._enabled_extensions, "data", set())
@@ -1185,7 +1195,12 @@ class McpServer:
                     current_proto = self._stdio_protocol_version
                     dispatch_payload, method = classify_stdio_request(request)
 
-                    if method == "tools/call":
+                    if method in (
+                        "tools/call",
+                        "tools/list",
+                        "resources/list",
+                        "resources/templates/list",
+                    ):
                         fut = executor.submit(
                             dispatch_with_context,
                             dispatch_payload,
@@ -1213,6 +1228,19 @@ class McpServer:
                             setattr(self._protocol_version, "data", current_proto)
                         try:
                             response = self.registry.dispatch(dispatch_payload)
+                        except Exception as e:
+                            logger.exception("[MCP] Unhandled stdio dispatch error")
+                            if isinstance(dispatch_payload, dict) and "id" in dispatch_payload:
+                                response = {
+                                    "jsonrpc": "2.0",
+                                    "error": {
+                                        "code": -32603,
+                                        "message": f"Internal error: {e}",
+                                    },
+                                    "id": dispatch_payload["id"],
+                                }
+                            else:
+                                response = None
                         finally:
                             setattr(self._transport_session_id, "data", None)
                             try:
@@ -1491,10 +1519,7 @@ class McpServer:
                 text = json.dumps(result, separators=(",", ":"))
                 max_chars = self.resource_output_limit_max_chars
                 if max_chars > 0 and len(text) > max_chars:
-                    total_chars = len(text)
-                    suffix = f"... [truncated {total_chars} chars total]"
-                    keep = max(0, max_chars - len(suffix))
-                    text = text[:keep] + suffix
+                    text = self._truncate_resource_json(text, uri, max_chars)
                 return {
                     "contents": [{
                         "uri": uri,
@@ -1510,6 +1535,44 @@ class McpServer:
             f"Resource not found: {uri}",
             {"uri": uri, "available_patterns": available},
         )
+
+    @staticmethod
+    def _truncate_resource_json(text: str, uri: str, max_chars: int) -> str:
+        """Build a valid JSON truncation wrapper that fits within max_chars."""
+        total_chars = len(text)
+        base_wrapper: dict[str, Any] = {
+            "truncated": True,
+            "uri": uri,
+            "total_chars": total_chars,
+            "max_chars": max_chars,
+            "preview": "",
+        }
+        empty_serialized = json.dumps(base_wrapper, separators=(",", ":"))
+        if len(empty_serialized) <= max_chars:
+            lo = 0
+            hi = min(total_chars, max_chars)
+            best = empty_serialized
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                base_wrapper["preview"] = text[:mid]
+                candidate = json.dumps(base_wrapper, separators=(",", ":"))
+                if len(candidate) <= max_chars:
+                    best = candidate
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            return best
+
+        compact = json.dumps(
+            {"truncated": True, "total_chars": total_chars},
+            separators=(",", ":"),
+        )
+        if len(compact) <= max_chars:
+            return compact
+        minimal = json.dumps({"truncated": True}, separators=(",", ":"))
+        if len(minimal) <= max_chars:
+            return minimal
+        return "{}"
 
     def _mcp_prompts_list(self, _meta: dict | None = None) -> dict:
         """MCP prompts/list method"""

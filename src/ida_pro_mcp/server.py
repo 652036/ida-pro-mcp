@@ -166,6 +166,11 @@ def _get_proxy_request_headers() -> dict[str, str]:
         session_id = transport_session_id.split(":", 1)[1]
         if session_id and session_id != "anonymous":
             headers["Mcp-Session-Id"] = session_id
+    proto_version = getattr(mcp._protocol_version, "data", None) or getattr(
+        mcp, "_stdio_protocol_version", None
+    )
+    if proto_version:
+        headers["Mcp-Protocol-Version"] = proto_version
     external_base_url = get_current_request_external_base_url()
     if external_base_url:
         headers[EXTERNAL_BASE_HEADER] = external_base_url
