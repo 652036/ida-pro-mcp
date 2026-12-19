@@ -265,13 +265,13 @@ class HttpConfigSecurityHardeningTests(unittest.TestCase):
                 self.assertEqual(status, 403)
 
                 # Invalid cors_policy returns 400 and is not persisted
-                status, _, _ = srv.request(
+                status, headers, _ = srv.request(
                     "POST",
                     "/config",
                     body=urlencode(
                         {
                             "csrf_token": csrf,
-                            "cors_policy": "invalid_policy_marker",
+                            "cors_policy": "invalid_policy_marker\r\nSet-Cookie: evil=1",
                         }
                     ),
                     headers={
@@ -280,7 +280,32 @@ class HttpConfigSecurityHardeningTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(status, 400)
+                self.assertNotIn("set-cookie", {k.lower() for k in headers})
                 self.assertNotIn("cors_policy", store)
+
+                # Non-latin-1 invalid cors_policy returns 400 cleanly instead of UnicodeEncodeError
+                status, _, _ = srv.request(
+                    "POST",
+                    "/config",
+                    body=urlencode({"csrf_token": csrf, "cors_policy": "☃"}),
+                    headers={
+                        "Origin": f"http://127.0.0.1:{srv.port}",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                self.assertEqual(status, 400)
+
+                # Non-ASCII CSRF token returns 403 cleanly instead of TypeError
+                status, _, _ = srv.request(
+                    "POST",
+                    "/config",
+                    body=urlencode({"csrf_token": "é", "cors_policy": "local"}),
+                    headers={
+                        "Origin": f"http://127.0.0.1:{srv.port}",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                self.assertEqual(status, 403)
 
                 # Switching to direct mode works, and subsequent same-origin /config POST still works
                 status, _, _ = srv.request(
@@ -558,7 +583,18 @@ class SafeRegexAndDeadlineTests(unittest.TestCase):
             rpc_mod = importlib.import_module("ida_pro_mcp.ida_mcp.rpc")
 
             # Unsafe patterns rejected by compile_safe_regex
-            for bad in ("(a+)+$", "(a*)*", "(a+){2,}", r"(a)\1", "(a|ab)+", "a" * 600):
+            for bad in (
+                "(a+)+$",
+                "(a*)*",
+                "(a+){2,}",
+                r"(a)\1",
+                "(a|ab)+",
+                "(a|a){2}X",
+                "(a|a){10}(a|a){10}X",
+                ".*.*.*X",
+                "a.*.*b",
+                "a" * 600,
+            ):
                 with self.subTest(pattern=bad):
                     with self.assertRaises(ValueError):
                         utils.compile_safe_regex(bad)

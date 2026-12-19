@@ -915,7 +915,7 @@ input[type="submit"]:hover {
         # Validate Content-Type
         content_type = self.headers.get("content-type", "").split(";")[0].strip()
         if content_type != "application/x-www-form-urlencoded":
-            self.send_error(400, f"Unsupported Content-Type: {content_type}")
+            self.send_error(400, "Unsupported Content-Type")
             return
 
         body = self._read_body()
@@ -930,14 +930,17 @@ input[type="submit"]:hover {
         # Validate CSRF token
         expected_csrf = _get_csrf_token(self.mcp_server)
         submitted_csrf = postvars.get("csrf_token", [""])[0]
-        if not submitted_csrf or not hmac.compare_digest(submitted_csrf, expected_csrf):
+        if not submitted_csrf or not hmac.compare_digest(
+            submitted_csrf.encode("utf-8"),
+            expected_csrf.encode("utf-8"),
+        ):
             self.send_error(403, "Invalid CSRF token")
             return
 
         # Validate CORS policy against explicit allowlist
         cors_policy = postvars.get("cors_policy", [DEFAULT_CORS_POLICY])[0]
         if cors_policy not in VALID_CORS_POLICIES:
-            self.send_error(400, f"Invalid CORS policy: {cors_policy}")
+            self.send_error(400, "Invalid CORS policy")
             return
         if not _save_and_publish_cors_policy(self.mcp_server, cors_policy):
             self.send_error(500, "Failed to save CORS policy")
