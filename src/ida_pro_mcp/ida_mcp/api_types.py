@@ -11,6 +11,7 @@ import idaapi
 from .rpc import tool
 from .sync import idasync
 from .utils import (
+    compile_pattern_matcher,
     normalize_list_input,
     normalize_dict_list,
     paginate,
@@ -535,10 +536,13 @@ def _type_kind(tif: ida_typeinf.tinfo_t) -> str:
 
     try:
         if tif.is_udt():
-            udt = ida_typeinf.udt_type_data_t()
-            if tif.get_udt_details(udt) and udt.is_union:
-                return "union"
-            return "struct"
+            try:
+                return "union" if tif.is_union() else "struct"
+            except AttributeError:
+                udt = ida_typeinf.udt_type_data_t()
+                if tif.get_udt_details(udt) and udt.is_union:
+                    return "union"
+                return "struct"
     except Exception:
         pass
 
@@ -572,30 +576,127 @@ def type_query(
     """Query local types with structured filters/projection-friendly output."""
     queries = normalize_dict_list(queries)
 
-    # Build one local catalog and page/filter it per query.
-    catalog: list[dict] = []
-    limit = ida_typeinf.get_ordinal_limit()
-    for ordinal in range(1, limit):
+    # Scan lightweight (ordinal, name) entries once per call without allocating tinfo_t.
+    til = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
+    limit = compat.get_ordinal_limit()
+    get_numbered_name = getattr(ida_typeinf, "get_numbered_type_name", None)
+    ordinal_names: list[tuple[int, str]] = []
+    if callable(get_numbered_name):
+        for ordinal in range(1, limit):
+            name = get_numbered_name(til, ordinal)
+            if name:
+                ordinal_names.append((ordinal, name))
+    else:
+        for ordinal in range(1, limit):
+            tif = ida_typeinf.tinfo_t()
+            if not tif.get_numbered_type(til, ordinal):
+                continue
+            name = tif.get_type_name()
+            if name:
+                ordinal_names.append((ordinal, name))
+
+    def _hydrate_row(
+        ordinal: int,
+        name: str,
+        *,
+        include_decl: bool,
+        include_members: bool,
+        max_members: int,
+        include_relationships: bool,
+        known_size: int | None = None,
+        known_kind: str | None = None,
+        known_is_udt: bool | None = None,
+    ) -> dict | None:
         tif = ida_typeinf.tinfo_t()
-        if not tif.get_numbered_type(None, ordinal):
-            continue
-        name = tif.get_type_name()
-        if not name:
-            continue
+        if not tif.get_numbered_type(til, ordinal):
+            return None
+        if known_is_udt is None:
+            try:
+                is_udt = bool(tif.is_udt())
+            except Exception:
+                is_udt = False
+        else:
+            is_udt = known_is_udt
+
+        out: dict = {
+            "ordinal": ordinal,
+            "name": name,
+            "size": known_size if known_size is not None else tif.get_size(),
+            "kind": known_kind if known_kind is not None else _type_kind(tif),
+        }
+
+        if include_decl:
+            out["declaration"] = str(tif)
+
+        udt = None
+        if (include_members or include_relationships) and is_udt:
+            candidate_udt = ida_typeinf.udt_type_data_t()
+            if tif.get_udt_details(candidate_udt):
+                udt = candidate_udt
+
+        if include_members:
+            members = []
+            member_count = 0
+            members_truncated = False
+            if udt is not None:
+                member_count = len(udt)
+                for idx, member in enumerate(udt):
+                    if idx >= max_members:
+                        members_truncated = True
+                        break
+                    members.append(
+                        {
+                            "name": member.name,
+                            "offset": hex(member.begin() // 8),
+                            "size": member.type.get_size(),
+                            "type": member.type._print(),
+                        }
+                    )
+            out["member_count"] = member_count
+            out["members"] = members
+            out["members_truncated"] = members_truncated
+
+        if include_relationships:
+            related: set[str] = set()
+            if udt is not None:
+                for member in udt:
+                    rel_name = member.type.get_type_name() or str(member.type)
+                    if rel_name:
+                        related.add(rel_name)
+            if tif.is_ptr():
+                pointed = ida_typeinf.tinfo_t()
+                try:
+                    if tif.get_pointed_object(pointed):
+                        rel_name = pointed.get_type_name() or str(pointed)
+                        if rel_name:
+                            related.add(rel_name)
+                except Exception:
+                    pass
+
+            related_list = sorted(related)
+            out["related_count"] = len(related_list)
+            out["related_types"] = related_list[:256]
+            out["related_truncated"] = len(related_list) > 256
+
+        return out
+
+    # Per-call lightweight metadata cache: ordinal -> (size, kind, is_udt), never retaining tinfo_t.
+    meta_cache: dict[int, tuple[int, str, bool] | None] = {}
+
+    def _get_ordinal_meta(ordinal: int) -> tuple[int, str, bool] | None:
+        if ordinal in meta_cache:
+            return meta_cache[ordinal]
+        tif = ida_typeinf.tinfo_t()
+        if not tif.get_numbered_type(til, ordinal):
+            meta_cache[ordinal] = None
+            return None
         try:
             is_udt = bool(tif.is_udt())
         except Exception:
             is_udt = False
-        catalog.append(
-            {
-                "ordinal": ordinal,
-                "name": name,
-                "size": tif.get_size(),
-                "kind": _type_kind(tif),
-                "_is_udt": is_udt,
-                "_tif": tif,
-            }
-        )
+        meta = (tif.get_size(), _type_kind(tif), is_udt)
+        meta_cache[ordinal] = meta
+        return meta
 
     results: list[dict] = []
     for query in queries:
@@ -618,97 +719,81 @@ def type_query(
         if max_members > 4096:
             max_members = 4096
 
-        filtered: list[dict] = []
-        for row in catalog:
-            tif = row.get("_tif")
-            if not isinstance(tif, ida_typeinf.tinfo_t):
-                continue
-            if kind == "any":
-                pass
-            elif kind == "udt":
-                if not row.get("_is_udt"):
-                    continue
-            elif row.get("kind") != kind:
-                continue
-            filtered.append(row)
-
         if filter_pattern:
-            filtered = pattern_filter(filtered, filter_pattern, "name")
-
-        if sort_by == "size":
-            filtered.sort(key=lambda r: int(r.get("size", 0) or 0), reverse=descending)
-        elif sort_by == "ordinal":
-            filtered.sort(key=lambda r: int(r.get("ordinal", 0) or 0), reverse=descending)
+            try:
+                name_matcher = compile_pattern_matcher(filter_pattern)
+                matched_names = [
+                    entry for entry in ordinal_names if name_matcher(entry[1])
+                ]
+            except Exception:
+                matched_names = []
         else:
-            filtered.sort(key=lambda r: str(r.get("name", "")).lower(), reverse=descending)
-
-        total = len(filtered)
-        page = paginate(filtered, offset, count)
+            matched_names = list(ordinal_names)
 
         output_rows: list[dict] = []
-        for row in page["data"]:
-            tif = row["_tif"]
-            out = {
-                "ordinal": row["ordinal"],
-                "name": row["name"],
-                "size": row["size"],
-                "kind": row["kind"],
-            }
+        if kind == "any" and sort_by != "size":
+            if sort_by == "ordinal":
+                matched_names.sort(key=lambda item: item[0], reverse=descending)
+            else:
+                matched_names.sort(key=lambda item: item[1].lower(), reverse=descending)
 
-            if include_decl:
-                out["declaration"] = str(tif)
+            total = len(matched_names)
+            page = paginate(matched_names, offset, count)
+            for ordinal, name in page["data"]:
+                cached = meta_cache.get(ordinal)
+                out = _hydrate_row(
+                    ordinal,
+                    name,
+                    include_decl=include_decl,
+                    include_members=include_members,
+                    max_members=max_members,
+                    include_relationships=include_relationships,
+                    known_size=cached[0] if cached is not None else None,
+                    known_kind=cached[1] if cached is not None else None,
+                    known_is_udt=cached[2] if cached is not None else None,
+                )
+                if out is not None:
+                    output_rows.append(out)
+        else:
+            # Inspect tinfo_t only for name-matched ordinals without retaining tinfo_t.
+            filtered_meta: list[tuple[int, str, int, str, bool]] = []
+            for ordinal, name in matched_names:
+                meta = _get_ordinal_meta(ordinal)
+                if meta is None:
+                    continue
+                row_size, row_kind, is_udt = meta
+                if kind == "udt":
+                    if not is_udt:
+                        continue
+                elif kind != "any" and row_kind != kind:
+                    continue
+                filtered_meta.append((ordinal, name, row_size, row_kind, is_udt))
 
-            udt = None
-            if (include_members or include_relationships) and row.get("_is_udt"):
-                candidate_udt = ida_typeinf.udt_type_data_t()
-                if tif.get_udt_details(candidate_udt):
-                    udt = candidate_udt
+            if sort_by == "size":
+                filtered_meta.sort(
+                    key=lambda item: int(item[2] or 0), reverse=descending
+                )
+            elif sort_by == "ordinal":
+                filtered_meta.sort(key=lambda item: item[0], reverse=descending)
+            else:
+                filtered_meta.sort(key=lambda item: item[1].lower(), reverse=descending)
 
-            if include_members:
-                members = []
-                member_count = 0
-                members_truncated = False
-                if udt is not None:
-                    member_count = len(udt)
-                    for idx, member in enumerate(udt):
-                        if idx >= max_members:
-                            members_truncated = True
-                            break
-                        members.append(
-                            {
-                                "name": member.name,
-                                "offset": hex(member.begin() // 8),
-                                "size": member.type.get_size(),
-                                "type": member.type._print(),
-                            }
-                        )
-                out["member_count"] = member_count
-                out["members"] = members
-                out["members_truncated"] = members_truncated
-
-            if include_relationships:
-                related: set[str] = set()
-                if udt is not None:
-                    for member in udt:
-                        rel_name = member.type.get_type_name() or str(member.type)
-                        if rel_name:
-                            related.add(rel_name)
-                if tif.is_ptr():
-                    pointed = ida_typeinf.tinfo_t()
-                    try:
-                        if tif.get_pointed_object(pointed):
-                            rel_name = pointed.get_type_name() or str(pointed)
-                            if rel_name:
-                                related.add(rel_name)
-                    except Exception:
-                        pass
-
-                related_list = sorted(related)
-                out["related_count"] = len(related_list)
-                out["related_types"] = related_list[:256]
-                out["related_truncated"] = len(related_list) > 256
-
-            output_rows.append(out)
+            total = len(filtered_meta)
+            page = paginate(filtered_meta, offset, count)
+            for ordinal, name, row_size, row_kind, is_udt in page["data"]:
+                out = _hydrate_row(
+                    ordinal,
+                    name,
+                    include_decl=include_decl,
+                    include_members=include_members,
+                    max_members=max_members,
+                    include_relationships=include_relationships,
+                    known_size=row_size,
+                    known_kind=row_kind,
+                    known_is_udt=is_udt,
+                )
+                if out is not None:
+                    output_rows.append(out)
 
         results.append(
             {

@@ -259,14 +259,90 @@ def _first_header_value(value: str | None) -> str | None:
     return first or None
 
 
+_SAFE_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$"
+)
+_SAFE_URL_PATH_RE = re.compile(r"^[A-Za-z0-9/._~-]*$")
+_UNSAFE_URL_CHARS = frozenset(" \t\r\n'\"`$|&;<>()\\")
+_TRUSTED_PROXIES_ENV = "IDA_MCP_TRUSTED_PROXIES"
+
+
+def _is_valid_url_hostname(hostname: str) -> bool:
+    if not hostname or len(hostname) > 253:
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+    return bool(_SAFE_HOSTNAME_RE.match(hostname))
+
+
+def _is_trusted_proxy_peer(client_host: str | None) -> bool:
+    if not client_host:
+        return False
+    host = client_host.strip()
+    if host.lower() == "localhost":
+        return True
+    try:
+        peer_ip = ipaddress.ip_address(host)
+    except ValueError:
+        peer_ip = None
+    if peer_ip is not None and peer_ip.is_loopback:
+        return True
+    raw_allowlist = os.environ.get(_TRUSTED_PROXIES_ENV, "").strip()
+    if not raw_allowlist:
+        return False
+    for entry in raw_allowlist.split(","):
+        token = entry.strip()
+        if not token:
+            continue
+        if token.lower() == host.lower():
+            return True
+        if peer_ip is not None:
+            try:
+                if "/" in token:
+                    if peer_ip in ipaddress.ip_network(token, strict=False):
+                        return True
+                elif peer_ip == ipaddress.ip_address(token):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def _normalize_external_base_url(url: str | None) -> str | None:
-    if not url:
+    if not url or not isinstance(url, str):
         return None
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _UNSAFE_URL_CHARS for ch in url):
         return None
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    if parsed.params or parsed.query or parsed.fragment:
+        return None
+    hostname = parsed.hostname
+    if not hostname or not _is_valid_url_hostname(hostname):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if not _SAFE_URL_PATH_RE.match(parsed.path):
+        return None
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = f"{host_part}:{port}" if port is not None else host_part
     path = parsed.path.rstrip("/")
-    return urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
+    return urlunparse((scheme, netloc, path, "", "", ""))
 
 
 def _normalize_forwarded_prefix(prefix: str | None) -> str:
@@ -283,10 +359,16 @@ def _normalize_forwarded_prefix(prefix: str | None) -> str:
 def _append_forwarded_port(authority: str, port: str | None) -> str:
     if not port:
         return authority
+    port_str = _strip_optional_quotes(port).strip()
+    if not (port_str.isascii() and port_str.isdigit()):
+        return authority
+    port_num = int(port_str)
+    if not (1 <= port_num <= 65535):
+        return authority
     try:
         parsed = urlparse(f"//{authority}")
         if parsed.hostname is not None and parsed.port is None:
-            return f"{authority}:{port}"
+            return f"{authority}:{port_num}"
     except ValueError:
         pass
     return authority
@@ -313,33 +395,49 @@ def _derive_external_base_url(
     *,
     bound_host: str | None = None,
     bound_port: int | None = None,
+    client_host: str | None = None,
 ) -> str | None:
-    propagated = _normalize_external_base_url(headers.get(EXTERNAL_BASE_HEADER))
-    if propagated:
-        return propagated
+    trust_proxy_headers = client_host is None or _is_trusted_proxy_peer(client_host)
 
-    forwarded = _parse_forwarded_header(headers.get("Forwarded"))
-    authority = forwarded.get("host") or _first_header_value(headers.get("X-Forwarded-Host"))
-    authority = authority or headers.get("Host")
-    if authority:
-        authority = authority.strip()
+    if trust_proxy_headers:
+        propagated = _normalize_external_base_url(headers.get(EXTERNAL_BASE_HEADER))
+        if propagated:
+            return propagated
 
-    forwarded_port = _first_header_value(headers.get("X-Forwarded-Port"))
-    if authority:
-        authority = _append_forwarded_port(authority, forwarded_port)
-    elif bound_host is not None and bound_port is not None:
-        authority = f"{bound_host}:{bound_port}"
+        forwarded = _parse_forwarded_header(headers.get("Forwarded"))
+        forwarded_authority = forwarded.get("host") or _first_header_value(
+            headers.get("X-Forwarded-Host")
+        )
+        forwarded_proto = forwarded.get("proto") or _first_header_value(
+            headers.get("X-Forwarded-Proto")
+        )
+        forwarded_port = _first_header_value(headers.get("X-Forwarded-Port"))
+        forwarded_prefix = _first_header_value(headers.get("X-Forwarded-Prefix"))
 
-    if not authority:
-        return None
+        if forwarded_authority or forwarded_proto or forwarded_port or forwarded_prefix:
+            authority = (forwarded_authority or headers.get("Host") or "").strip()
+            if authority:
+                authority = _append_forwarded_port(authority, forwarded_port)
+            elif bound_host is not None and bound_port is not None:
+                authority = f"{bound_host}:{bound_port}"
+            if authority:
+                scheme = (forwarded_proto or "http").strip().lower()
+                prefix = _normalize_forwarded_prefix(forwarded_prefix)
+                candidate = _normalize_external_base_url(f"{scheme}://{authority}{prefix}")
+                if candidate:
+                    return candidate
 
-    scheme = (
-        forwarded.get("proto")
-        or _first_header_value(headers.get("X-Forwarded-Proto"))
-        or "http"
-    ).strip().lower()
-    prefix = _normalize_forwarded_prefix(_first_header_value(headers.get("X-Forwarded-Prefix")))
-    return _normalize_external_base_url(f"{scheme}://{authority}{prefix}")
+    host_header = (headers.get("Host") or "").strip()
+    if host_header:
+        from_host = _normalize_external_base_url(f"http://{host_header}")
+        if from_host:
+            return from_host
+
+    if bound_host is not None and bound_port is not None:
+        host_part = f"[{bound_host}]" if ":" in bound_host else bound_host
+        return _normalize_external_base_url(f"http://{host_part}:{bound_port}")
+
+    return None
 
 class McpHttpRequestHandler(BaseHTTPRequestHandler):
     server_version = "zeromcp/1.3.0"
@@ -790,6 +888,7 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
                 self.headers,
                 bound_host=self.server.server_address[0],
                 bound_port=self.server.server_address[1],
+                client_host=self.client_address[0] if self.client_address else None,
             )
         )
 
@@ -875,6 +974,7 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
                 self.headers,
                 bound_host=self.server.server_address[0],
                 bound_port=self.server.server_address[1],
+                client_host=self.client_address[0] if self.client_address else None,
             )
         )
 

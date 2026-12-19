@@ -21,6 +21,7 @@ from .utils import (
     StructureDefinition,
     StructureMember,
     get_image_size,
+    get_input_file_hashes,
     parse_address,
 )
 from . import compat
@@ -35,43 +36,21 @@ from . import compat
 @idasync
 def idb_metadata_resource() -> Metadata:
     """Get IDB file metadata (path, arch, base address, size, hashes)"""
-    import hashlib
-
     path = idc.get_idb_path()
     module = ida_nalt.get_root_filename()
     base = hex(idaapi.get_imagebase())
     size = hex(get_image_size())
-
-    input_path = ida_nalt.get_input_file_path()
-    try:
-        import zlib
-
-        md5_hash = hashlib.md5()
-        sha256_hash = hashlib.sha256()
-        crc = 0
-        total_size = 0
-        with open(input_path, "rb") as f:
-            while chunk := f.read(1024 * 1024):
-                md5_hash.update(chunk)
-                sha256_hash.update(chunk)
-                crc = zlib.crc32(chunk, crc)
-                total_size += len(chunk)
-        md5 = md5_hash.hexdigest()
-        sha256 = sha256_hash.hexdigest()
-        crc32 = hex(crc & 0xFFFFFFFF)
-        filesize = hex(total_size)
-    except Exception:
-        md5 = sha256 = crc32 = filesize = "unavailable"
+    hashes = get_input_file_hashes(include_crc32=True, include_filesize=True)
 
     return Metadata(
         path=path,
         module=module,
         base=base,
         size=size,
-        md5=md5,
-        sha256=sha256,
-        crc32=crc32,
-        filesize=filesize,
+        md5=hashes["md5"],
+        sha256=hashes["sha256"],
+        crc32=hashes["crc32"],
+        filesize=hashes["filesize"],
     )
 
 

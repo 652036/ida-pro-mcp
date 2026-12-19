@@ -1,10 +1,13 @@
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import struct
 import sys
 import tempfile
+import threading
+import zlib
 from typing import (
     Annotated,
     Any,
@@ -22,6 +25,7 @@ import ida_bytes
 import ida_funcs
 import ida_hexrays
 import ida_kernwin
+import ida_lines
 import ida_nalt
 import ida_typeinf
 import idaapi
@@ -975,12 +979,111 @@ def paginate(data: list[T], offset: int, count: int) -> Page[T]:
     }
 
 
+_MAX_SAFE_REGEX_LENGTH = 512
+_MAX_SAFE_GLOB_LENGTH = 512
+
+try:
+    from re import _parser as _re_parser  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    import sre_parse as _re_parser  # type: ignore[no-redef]
+
+
+_REGEX_REPEAT_OPS = frozenset(
+    op
+    for op in (
+        getattr(_re_parser, "MAX_REPEAT", None),
+        getattr(_re_parser, "MIN_REPEAT", None),
+        getattr(_re_parser, "POSSESSIVE_REPEAT", None),
+    )
+    if op is not None
+)
+_REGEX_BACKREF_OPS = frozenset(
+    op
+    for op in (
+        getattr(_re_parser, "GROUPREF", None),
+        getattr(_re_parser, "GROUPREF_EXISTS", None),
+        getattr(_re_parser, "GROUPREF_IGNORE", None),
+        getattr(_re_parser, "GROUPREF_LOC_IGNORE", None),
+        getattr(_re_parser, "GROUPREF_UNI_IGNORE", None),
+    )
+    if op is not None
+)
+_REGEX_SUBPATTERN_OP = getattr(_re_parser, "SUBPATTERN", None)
+_REGEX_BRANCH_OP = getattr(_re_parser, "BRANCH", None)
+_REGEX_ASSERT_OPS = frozenset(
+    op
+    for op in (
+        getattr(_re_parser, "ASSERT", None),
+        getattr(_re_parser, "ASSERT_NOT", None),
+    )
+    if op is not None
+)
+_REGEX_MAXREPEAT = getattr(_re_parser, "MAXREPEAT", 2**32 - 1)
+
+
+def _validate_regex_ast(
+    nodes: Any,
+    *,
+    in_quantifier: bool = False,
+    in_unbounded_quantifier: bool = False,
+) -> None:
+    for op, av in nodes:
+        if op in _REGEX_BACKREF_OPS:
+            raise ValueError("Unsafe regex: backreferences are not allowed")
+        if op in _REGEX_REPEAT_OPS:
+            _min_r, max_r, subpattern = av
+            if in_quantifier:
+                raise ValueError("Unsafe regex: nested quantifiers are not allowed")
+            is_unbounded = max_r == _REGEX_MAXREPEAT or max_r > 10
+            _validate_regex_ast(
+                subpattern,
+                in_quantifier=True,
+                in_unbounded_quantifier=is_unbounded,
+            )
+        elif op == _REGEX_SUBPATTERN_OP:
+            _validate_regex_ast(
+                av[3],
+                in_quantifier=in_quantifier,
+                in_unbounded_quantifier=in_unbounded_quantifier,
+            )
+        elif op == _REGEX_BRANCH_OP:
+            if in_unbounded_quantifier:
+                raise ValueError(
+                    "Unsafe regex: alternation inside unbounded quantifier is not allowed"
+                )
+            for branch in av[1]:
+                _validate_regex_ast(
+                    branch,
+                    in_quantifier=in_quantifier,
+                    in_unbounded_quantifier=in_unbounded_quantifier,
+                )
+        elif op in _REGEX_ASSERT_OPS:
+            _validate_regex_ast(
+                av[1],
+                in_quantifier=in_quantifier,
+                in_unbounded_quantifier=in_unbounded_quantifier,
+            )
+
+
+def compile_safe_regex(
+    pattern: str,
+    flags: int = 0,
+    max_length: int = _MAX_SAFE_REGEX_LENGTH,
+) -> re.Pattern[str]:
+    """Compile a user-supplied regex after enforcing length and linear-time AST bounds."""
+    if not isinstance(pattern, str):
+        raise ValueError("Regex pattern must be a string")
+    if len(pattern) > max_length:
+        raise ValueError(
+            f"Regex pattern exceeds maximum length of {max_length} characters"
+        )
+    parsed = _re_parser.parse(pattern, flags)
+    _validate_regex_ast(parsed)
+    return re.compile(pattern, flags)
+
+
 def compile_pattern_matcher(pattern: str) -> Callable[[str], bool]:
     """Compile a regex (/pat/flags), glob (* or ?), or case-insensitive substring matcher."""
-    regex = None
-    glob_regex = None
-    pattern_lower = ""
-
     # Regex pattern: /pattern/flags
     if pattern.startswith("/") and pattern.count("/") >= 2:
         last_slash = pattern.rfind("/")
@@ -996,23 +1099,20 @@ def compile_pattern_matcher(pattern: str) -> Callable[[str], bool]:
             elif ch == "s":
                 flags |= re.DOTALL
 
-        try:
-            regex = re.compile(body, flags or re.IGNORECASE)
-        except re.error:
-            regex = None
-    # Glob pattern: contains * or ?
-    elif "*" in pattern or "?" in pattern:
-        glob_regex = re.compile(fnmatch.translate(os.path.normcase(pattern.lower())))
-    else:
-        pattern_lower = pattern.lower()
-
-    if regex is None and glob_regex is None and not pattern_lower:
-        pattern_lower = pattern.lower()
-
-    if regex is not None:
+        regex = compile_safe_regex(body, flags or re.IGNORECASE)
         return lambda text: bool(regex.search(text))
-    if glob_regex is not None:
+
+    # Glob pattern: contains * or ?
+    if "*" in pattern or "?" in pattern:
+        if len(pattern) > _MAX_SAFE_GLOB_LENGTH:
+            raise ValueError(
+                f"Glob pattern exceeds maximum length of {_MAX_SAFE_GLOB_LENGTH} characters"
+            )
+        collapsed = re.sub(r"\*{2,}", "*", pattern)
+        glob_regex = re.compile(fnmatch.translate(os.path.normcase(collapsed.lower())))
         return lambda text: bool(glob_regex.match(os.path.normcase(text.lower())))
+
+    pattern_lower = pattern.lower()
     return lambda text: pattern_lower in text.lower()
 
 
@@ -1030,6 +1130,173 @@ def pattern_filter(data: list[T], pattern: str, key: str) -> list[T]:
         return "" if v is None else str(v)
 
     return [item for item in data if matcher(get_value(item))]
+
+
+# ============================================================================
+# Input File Hash Metadata (IDB-first with cached 1 MiB disk fallback)
+# ============================================================================
+
+_file_hash_cache_lock = threading.Lock()
+_file_hash_cache: dict[tuple[str, str, int, int], dict[str, str]] = {}
+
+
+def invalidate_file_hash_cache() -> None:
+    """Drop cached disk fallback hashes (call on IDB close or switch)."""
+    with _file_hash_cache_lock:
+        _file_hash_cache.clear()
+
+
+def _normalize_digest_hex(value: Any, expected_hex_len: int) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) * 2 != expected_hex_len:
+            return None
+        return value.hex().lower()
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text.startswith("0x"):
+            text = text[2:]
+        if len(text) == expected_hex_len and all(
+            ch in "0123456789abcdef" for ch in text
+        ):
+            return text
+    return None
+
+
+def _call_ida_nalt(attr: str) -> Any:
+    fn = getattr(ida_nalt, attr, None)
+    if not callable(fn):
+        return None
+    try:
+        return fn()
+    except Exception:
+        return None
+
+
+def get_input_file_hashes(
+    *,
+    include_crc32: bool = False,
+    include_filesize: bool = False,
+) -> dict[str, str]:
+    """Return input file hashes/size from stored IDB metadata, with cached disk fallback."""
+    requested = ["md5", "sha256"]
+    if include_crc32:
+        requested.append("crc32")
+    if include_filesize:
+        requested.append("filesize")
+
+    result: dict[str, str] = {}
+
+    md5_val = _normalize_digest_hex(_call_ida_nalt("retrieve_input_file_md5"), 32)
+    if md5_val is not None:
+        result["md5"] = md5_val
+
+    sha256_val = _normalize_digest_hex(
+        _call_ida_nalt("retrieve_input_file_sha256"), 64
+    )
+    if sha256_val is not None:
+        result["sha256"] = sha256_val
+
+    has_stored_digest = ("md5" in result) or ("sha256" in result)
+
+    if include_crc32:
+        raw_crc = _call_ida_nalt("retrieve_input_file_crc32")
+        if (
+            isinstance(raw_crc, int)
+            and not isinstance(raw_crc, bool)
+            and raw_crc >= 0
+            and (raw_crc > 0 or has_stored_digest)
+        ):
+            result["crc32"] = hex(raw_crc & 0xFFFFFFFF)
+
+    if include_filesize:
+        raw_size = _call_ida_nalt("retrieve_input_file_size")
+        if (
+            isinstance(raw_size, int)
+            and not isinstance(raw_size, bool)
+            and raw_size >= 0
+            and (raw_size > 0 or has_stored_digest)
+        ):
+            result["filesize"] = hex(raw_size)
+
+    missing = [field for field in requested if field not in result]
+    if not missing:
+        return result
+
+    input_path = _call_ida_nalt("get_input_file_path")
+    if not input_path or not isinstance(input_path, str):
+        for field in missing:
+            result[field] = "unavailable"
+        return result
+
+    try:
+        idb_path = idc.get_idb_path() or ""
+    except Exception:
+        idb_path = ""
+
+    try:
+        st = os.stat(input_path)
+        cache_key = (idb_path, input_path, st.st_size, st.st_mtime_ns)
+    except OSError:
+        for field in missing:
+            result[field] = "unavailable"
+        return result
+
+    with _file_hash_cache_lock:
+        cached = _file_hash_cache.get(cache_key)
+        if cached is not None:
+            still_missing = []
+            for field in missing:
+                if field in cached:
+                    result[field] = cached[field]
+                else:
+                    still_missing.append(field)
+            missing = still_missing
+
+    if not missing:
+        return result
+
+    need_md5 = "md5" in missing
+    need_sha256 = "sha256" in missing
+    need_crc32 = "crc32" in missing
+    need_filesize = "filesize" in missing
+
+    try:
+        md5_hash = hashlib.md5() if need_md5 else None
+        sha256_hash = hashlib.sha256() if need_sha256 else None
+        crc = 0
+        total_size = 0
+        with open(input_path, "rb") as f:
+            while chunk := f.read(1024 * 1024):
+                if md5_hash is not None:
+                    md5_hash.update(chunk)
+                if sha256_hash is not None:
+                    sha256_hash.update(chunk)
+                if need_crc32:
+                    crc = zlib.crc32(chunk, crc)
+                if need_filesize:
+                    total_size += len(chunk)
+
+        computed: dict[str, str] = {}
+        if md5_hash is not None:
+            computed["md5"] = md5_hash.hexdigest()
+        if sha256_hash is not None:
+            computed["sha256"] = sha256_hash.hexdigest()
+        if need_crc32:
+            computed["crc32"] = hex(crc & 0xFFFFFFFF)
+        if need_filesize:
+            computed["filesize"] = hex(total_size)
+
+        with _file_hash_cache_lock:
+            entry = _file_hash_cache.setdefault(cache_key, {})
+            entry.update(computed)
+        result.update(computed)
+    except Exception:
+        for field in missing:
+            result[field] = "unavailable"
+
+    return result
 
 
 def refresh_decompiler_widget():
@@ -1471,6 +1738,8 @@ def scan_function_body(
     include_comments: bool = False,
     include_assembly: bool = False,
     include_globals: bool = False,
+    include_disasm_lines: bool = False,
+    max_disasm_lines: int | None = None,
 ) -> dict[str, Any]:
     """Walk `idautils.FuncItems(func.start_ea)` once, extracting requested facets.
 
@@ -1488,6 +1757,8 @@ def scan_function_body(
             "comments": {},
             "assembly": "" if include_assembly else None,
             "globals": set(),
+            "disasm_lines": [],
+            "disasm_truncated": False,
         }
 
     strings: list[String] = []
@@ -1495,6 +1766,8 @@ def scan_function_body(
     callees: list[dict[str, str]] = []
     comments: dict[str, dict[str, str]] = {}
     global_refs: set[int] = set()
+    disasm_lines: list[str] = []
+    disasm_truncated = False
 
     asm_lines: list[str] | None = None
     asm_failed = False
@@ -1510,6 +1783,9 @@ def scan_function_body(
 
     need_decode = include_constants or include_callees
     need_xrefs = include_strings or include_globals
+    has_other_facets = (
+        need_decode or need_xrefs or include_comments or include_assembly
+    )
     insn = idaapi.insn_t() if need_decode else None
     call_itypes = (idaapi.NN_call, idaapi.NN_callfi, idaapi.NN_callni)
     callee_op_types = (idaapi.o_mem, idaapi.o_near, idaapi.o_far)
@@ -1519,6 +1795,16 @@ def scan_function_body(
     seen_global_targets: set[int] = set()
 
     for item_ea in idautils.FuncItems(func.start_ea):
+        if include_disasm_lines and not disasm_truncated:
+            if max_disasm_lines is not None and len(disasm_lines) >= max_disasm_lines:
+                disasm_truncated = True
+                if not has_other_facets:
+                    break
+            else:
+                line = ida_lines.generate_disasm_line(item_ea, 0)
+                instruction = ida_lines.tag_remove(line) if line else ""
+                disasm_lines.append(f"{item_ea:x}  {compact_whitespace(instruction)}")
+
         if need_decode:
             decoded_len = idaapi.decode_insn(insn, item_ea)
             if decoded_len > 0:
@@ -1626,6 +1912,8 @@ def scan_function_body(
         "comments": comments,
         "assembly": assembly_out,
         "globals": global_refs,
+        "disasm_lines": disasm_lines,
+        "disasm_truncated": disasm_truncated,
     }
 
 
