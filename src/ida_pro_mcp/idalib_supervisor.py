@@ -106,10 +106,21 @@ WORKER_OPEN_TIMEOUT_SEC = _env_float("IDA_MCP_OPEN_TIMEOUT", 1800.0)
 
 # Short startup timeout when spawning a schema-only worker for tools/list or
 # resources/list discovery so stdio/HTTP clients are never blocked for 120s.
+# Set IDA_MCP_SCHEMA_WORKER_TIMEOUT=0 to disable the short timeout.
 WORKER_SCHEMA_TIMEOUT_SEC = _env_float("IDA_MCP_SCHEMA_WORKER_TIMEOUT", 5.0)
 
 _OUTPUT_PATH_RE = re.compile(r"^/output/([a-f0-9-]+)\.(\w+)$")
 _OUTPUT_OWNER_CACHE_MAX = 512
+_PROXY_SKIP_RESPONSE_HEADERS = frozenset(
+    {
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "date",
+        "server",
+        "content-length",
+    }
+)
 
 
 def _import_zeromcp():
@@ -1756,7 +1767,7 @@ class IdalibSupervisor:
             cached = self._tools_cache.get(cache_key)
         if cached is not None:
             return json.loads(cached)
-        timeout = WORKER_SCHEMA_TIMEOUT_SEC
+        timeout = WORKER_SCHEMA_TIMEOUT_SEC if WORKER_SCHEMA_TIMEOUT_SEC > 0 else None
         worker = self._schema_or_idle_worker(timeout=timeout)
         response = self._worker_rpc(
             worker,
@@ -1794,7 +1805,7 @@ class IdalibSupervisor:
             cached = self._resources_cache.get(method)
         if cached is not None:
             return json.loads(cached)
-        timeout = WORKER_SCHEMA_TIMEOUT_SEC
+        timeout = WORKER_SCHEMA_TIMEOUT_SEC if WORKER_SCHEMA_TIMEOUT_SEC > 0 else None
         worker = self._schema_or_idle_worker(timeout=timeout)
         response = self._worker_rpc(
             worker,
@@ -2224,9 +2235,14 @@ class SupervisorHttpRequestHandler(McpHttpRequestHandler):
             status, _, response_headers, body = proxied
             self.send_response(status)
             for header, value in response_headers:
-                if header.lower() == "transfer-encoding":
+                header_lower = header.lower()
+                if (
+                    header_lower in _PROXY_SKIP_RESPONSE_HEADERS
+                    or header_lower.startswith("access-control-")
+                ):
                     continue
                 self.send_header(header, value)
+            self.send_header("Content-Length", str(len(body)))
             self.send_cors_headers()
             self.end_headers()
             self.wfile.write(body)

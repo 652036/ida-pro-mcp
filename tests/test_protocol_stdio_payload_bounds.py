@@ -78,11 +78,15 @@ class _RunningHttpServer:
             conn.close()
 
     def get(self, path: str, headers: dict[str, str] | None = None):
+        status, raw_headers, body = self.get_raw(path, headers=headers)
+        return status, dict(raw_headers), body
+
+    def get_raw(self, path: str, headers: dict[str, str] | None = None):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
         try:
             conn.request("GET", path, headers=headers or {})
             resp = conn.getresponse()
-            return resp.status, dict(resp.getheaders()), resp.read()
+            return resp.status, resp.getheaders(), resp.read()
         finally:
             conn.close()
 
@@ -326,12 +330,76 @@ class ProtocolVersionForwardingTests(unittest.TestCase):
                     f"https://public.example.com/ida/output/{output_id}.json",
                 )
 
-                dl_status, _, dl_body = sup_srv.get(f"/output/{output_id}.json")
+                dl_status, dl_raw_headers, dl_body = sup_srv.get_raw(
+                    f"/output/{output_id}.json",
+                    headers={"Origin": "http://localhost:3000"},
+                )
                 self.assertEqual(dl_status, 200)
                 self.assertEqual(
                     json.loads(dl_body.decode("utf-8")),
                     {"blob": "Z" * 65000, "tag": "huge"},
                 )
+                lower_names = [name.lower() for name, _ in dl_raw_headers]
+                self.assertEqual(lower_names.count("access-control-allow-origin"), 1)
+                self.assertEqual(lower_names.count("date"), 1)
+                self.assertEqual(lower_names.count("server"), 1)
+                self.assertEqual(lower_names.count("content-length"), 1)
+                self.assertNotIn("transfer-encoding", lower_names)
+                self.assertNotIn("connection", lower_names)
+                self.assertNotIn("keep-alive", lower_names)
+                dl_header_map = {name.lower(): val for name, val in dl_raw_headers}
+                self.assertEqual(
+                    dl_header_map["access-control-allow-origin"],
+                    "http://localhost:3000",
+                )
+                self.assertEqual(dl_header_map["content-length"], str(len(dl_body)))
+
+                # Chunked upstream response without Content-Length still gets exact
+                # Content-Length and strips hop-by-hop + duplicate CORS/Date/Server headers
+                chunked_payload = b'{"chunked":true}'
+                with patch.object(
+                    sup,
+                    "proxy_output_download",
+                    return_value=(
+                        200,
+                        "OK",
+                        [
+                            ("Content-Type", "application/json"),
+                            ("Transfer-Encoding", "chunked"),
+                            ("Connection", "keep-alive"),
+                            ("Keep-Alive", "timeout=5"),
+                            ("Date", "Thu, 01 Jan 1970 00:00:00 GMT"),
+                            ("Server", "UpstreamWorker/1.0"),
+                            ("Access-Control-Allow-Origin", "*"),
+                            ("Access-Control-Allow-Methods", "GET"),
+                        ],
+                        chunked_payload,
+                    ),
+                ):
+                    c_status, c_raw_headers, c_body = sup_srv.get_raw(
+                        f"/output/{output_id}.json",
+                        headers={"Origin": "http://localhost:3000"},
+                    )
+                self.assertEqual(c_status, 200)
+                self.assertEqual(c_body, chunked_payload)
+                c_lower_names = [name.lower() for name, _ in c_raw_headers]
+                self.assertEqual(c_lower_names.count("access-control-allow-origin"), 1)
+                self.assertEqual(c_lower_names.count("date"), 1)
+                self.assertEqual(c_lower_names.count("server"), 1)
+                self.assertEqual(c_lower_names.count("content-length"), 1)
+                self.assertNotIn("transfer-encoding", c_lower_names)
+                self.assertNotIn("connection", c_lower_names)
+                self.assertNotIn("keep-alive", c_lower_names)
+                self.assertNotIn("access-control-allow-methods", c_lower_names)
+                c_header_map = {name.lower(): val for name, val in c_raw_headers}
+                self.assertEqual(
+                    c_header_map["access-control-allow-origin"],
+                    "http://localhost:3000",
+                )
+                self.assertEqual(
+                    c_header_map["content-length"], str(len(chunked_payload))
+                )
+                self.assertEqual(c_header_map["content-type"], "application/json")
 
                 # Missing output ID returns 404
                 miss_status, _, _ = sup_srv.get("/output/00000000-0000-0000-0000-000000000000.json")
@@ -514,6 +582,43 @@ class SupervisorNotificationAndValidationTests(unittest.TestCase):
         self.assertTrue({"idb_open", "idb_list", "idb_close"}.issubset(tool_names))
         self.assertEqual(by_id[3]["error"]["code"], -32602)
         self.assertEqual(by_id[4]["result"], {})
+
+    def test_schema_worker_timeout_zero_or_negative_disables_timeout(self):
+        for configured in (0.0, -1.0):
+            with self.subTest(WORKER_SCHEMA_TIMEOUT_SEC=configured):
+                sup = supmod.IdalibSupervisor(supmod.mcp)
+                worker = supmod.WorkerSession(
+                    session_id="schema",
+                    input_path="",
+                    filename="",
+                    host="127.0.0.1",
+                    port=12345,
+                    process=_FakeAliveProc(),
+                )
+                seen_schema_timeouts: list[float | None] = []
+                seen_rpc_timeouts: list[float | None] = []
+
+                def fake_schema_or_idle(*, timeout=None):
+                    seen_schema_timeouts.append(timeout)
+                    return worker
+
+                def fake_worker_rpc(_worker, payload, *, timeout=None):
+                    seen_rpc_timeouts.append(timeout)
+                    method = payload["method"]
+                    if method == "tools/list":
+                        return {"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}
+                    key = "resources" if method == "resources/list" else "resourceTemplates"
+                    return {"jsonrpc": "2.0", "id": 1, "result": {key: []}}
+
+                sup._schema_or_idle_worker = fake_schema_or_idle  # type: ignore[method-assign]
+                sup._worker_rpc = fake_worker_rpc  # type: ignore[method-assign]
+
+                with patch.object(supmod, "WORKER_SCHEMA_TIMEOUT_SEC", configured):
+                    self.assertEqual(sup.worker_tools(), [])
+                    self.assertEqual(sup.worker_resources("resources/list"), [])
+
+                self.assertEqual(seen_schema_timeouts, [None, None])
+                self.assertEqual(seen_rpc_timeouts, [None, None])
 
 
 class ResourceErrorsTruncationAndBoundsTests(unittest.TestCase):
