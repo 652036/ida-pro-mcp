@@ -339,6 +339,18 @@ def dispatch_proxy(request: dict | str | bytes | bytearray) -> JsonRpcResponse |
 mcp.registry.dispatch = dispatch_proxy
 
 
+_PROXY_SKIP_RESPONSE_HEADERS = frozenset(
+    {
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "date",
+        "server",
+        "content-length",
+    }
+)
+
+
 class ProxyHttpRequestHandler(McpHttpRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -353,9 +365,14 @@ class ProxyHttpRequestHandler(McpHttpRequestHandler):
 
             self.send_response(status)
             for header, value in response_headers:
-                if header.lower() == "transfer-encoding":
+                header_lower = header.lower()
+                if (
+                    header_lower in _PROXY_SKIP_RESPONSE_HEADERS
+                    or header_lower.startswith("access-control-")
+                ):
                     continue
                 self.send_header(header, value)
+            self.send_header("Content-Length", str(len(body)))
             self.send_cors_headers()
             self.end_headers()
             self.wfile.write(body)

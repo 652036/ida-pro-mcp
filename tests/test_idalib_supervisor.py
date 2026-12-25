@@ -2377,3 +2377,275 @@ def test_prune_dead_worker_sessions_locked_does_not_terminate_under_lock(tmp_pat
     finally:
         sup._release_worker_slot()
 
+
+def test_supervisor_resources_list_and_templates_rewrite_to_database_scoped(tmp_path):
+    class _ResourceSupervisor(_FakeSupervisor):
+        def _worker_rpc(self, worker, payload, *, timeout=None):
+            method = payload.get("method")
+            if method == "resources/list":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload.get("id"),
+                    "result": {
+                        "resources": [
+                            {
+                                "uri": "ida://idb/metadata",
+                                "name": "idb_metadata_resource",
+                                "description": "Metadata",
+                                "mimeType": "application/json",
+                            }
+                        ]
+                    },
+                }
+            if method == "resources/templates/list":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload.get("id"),
+                    "result": {
+                        "resourceTemplates": [
+                            {
+                                "uriTemplate": "ida://struct/{name}",
+                                "name": "struct_name_resource",
+                                "description": "Struct",
+                                "mimeType": "application/json",
+                            }
+                        ]
+                    },
+                }
+            return super()._worker_rpc(worker, payload, timeout=timeout)
+
+    sample1 = tmp_path / "alpha.bin"
+    sample2 = tmp_path / "beta.bin"
+    sample1.write_bytes(b"a")
+    sample2.write_bytes(b"b")
+
+    sup = _ResourceSupervisor()
+    old_supervisor = supmod.supervisor
+    supmod.supervisor = sup
+    try:
+        # With 0 open sessions: resources/list only lists local ida://databases,
+        # while resources/templates/list exposes database-scoped templates for both
+        # static and parameterized worker resources.
+        res_empty = supmod._handle_resources_list({"jsonrpc": "2.0", "id": 1, "method": "resources/list"})
+        assert res_empty is not None
+        assert [r["uri"] for r in res_empty["result"]["resources"]] == ["ida://databases"]
+
+        tmpl_resp = supmod._handle_resource_templates_list(
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/templates/list"}
+        )
+        assert tmpl_resp is not None
+        template_uris = [t["uriTemplate"] for t in tmpl_resp["result"]["resourceTemplates"]]
+        assert "ida://idb/metadata?database={database}" in template_uris
+        assert "ida://struct/{name}?database={database}" in template_uris
+
+        # Open two sessions and verify concrete database-scoped URIs are advertised.
+        sup.open_session(str(sample1), session_id="alpha")
+        sup.open_session(str(sample2), session_id="beta")
+        res_open = supmod._handle_resources_list({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
+        assert res_open is not None
+        uris = [r["uri"] for r in res_open["result"]["resources"]]
+        assert "ida://databases" in uris
+        assert "ida://idb/metadata?database=alpha" in uris
+        assert "ida://idb/metadata?database=beta" in uris
+    finally:
+        supmod.supervisor = old_supervisor
+
+
+def test_supervisor_resources_read_routes_and_returns_minus_32002(tmp_path):
+    class _ResourceReadSupervisor(_FakeSupervisor):
+        def __init__(self):
+            super().__init__()
+            self.read_calls: list[tuple[str, str]] = []
+            self.fail_next = False
+
+        def _worker_rpc(self, worker, payload, *, timeout=None):
+            if payload.get("method") == "resources/read":
+                uri = payload["params"]["uri"]
+                self.read_calls.append((worker.session_id, uri))
+                if self.fail_next:
+                    self.fail_next = False
+                    raise ConnectionResetError("worker disconnected after send")
+                if uri == "ida://idb/metadata":
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload.get("id"),
+                        "result": {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps({"session": worker.session_id}),
+                                }
+                            ]
+                        },
+                    }
+                if uri == "ida://struct/Foo":
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": payload.get("id"),
+                        "result": {
+                            "contents": [
+                                {
+                                    "uri": uri,
+                                    "mimeType": "application/json",
+                                    "text": json.dumps({"name": "Foo", "db": worker.session_id}),
+                                }
+                            ]
+                        },
+                    }
+                return {
+                    "jsonrpc": "2.0",
+                    "id": payload.get("id"),
+                    "error": {
+                        "code": -32002,
+                        "message": f"Resource not found: {uri}",
+                        "data": {"uri": uri},
+                    },
+                }
+            return super()._worker_rpc(worker, payload, timeout=timeout)
+
+    sample1 = tmp_path / "one.bin"
+    sample2 = tmp_path / "two.bin"
+    sample1.write_bytes(b"1")
+    sample2.write_bytes(b"2")
+
+    sup = _ResourceReadSupervisor()
+    old_supervisor = supmod.supervisor
+    supmod.supervisor = sup
+    try:
+        # Local ida://databases works with 0 open sessions
+        local_resp = supmod._handle_resources_read(
+            {"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": "ida://databases"}}
+        )
+        assert local_resp is not None
+        assert "result" in local_resp
+        assert local_resp["result"]["contents"][0]["uri"] == "ida://databases"
+
+        # No open sessions -> -32002 with data.uri
+        no_db = supmod._handle_resources_read(
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "ida://idb/metadata"}}
+        )
+        assert no_db is not None
+        assert no_db["error"]["code"] == -32002
+        assert no_db["error"]["data"]["uri"] == "ida://idb/metadata"
+
+        # Invalid scheme -> -32002 with data.uri
+        bad_scheme = supmod._handle_resources_read(
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "http://example.com/x"}}
+        )
+        assert bad_scheme is not None
+        assert bad_scheme["error"]["code"] == -32002
+        assert bad_scheme["error"]["data"]["uri"] == "http://example.com/x"
+
+        # Single open session allows unscoped URI and explicit ?database= / ida://db/
+        sup.open_session(str(sample1), session_id="one")
+
+        unscoped = supmod._handle_resources_read(
+            {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "ida://idb/metadata"}}
+        )
+        assert unscoped is not None
+        assert json.loads(unscoped["result"]["contents"][0]["text"]) == {"session": "one"}
+        assert unscoped["result"]["contents"][0]["uri"] == "ida://idb/metadata"
+
+        scoped_q = supmod._handle_resources_read(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "resources/read",
+                "params": {"uri": "ida://struct/Foo?database=one"},
+            }
+        )
+        assert scoped_q is not None
+        assert scoped_q["result"]["contents"][0]["uri"] == "ida://struct/Foo?database=one"
+        assert json.loads(scoped_q["result"]["contents"][0]["text"]) == {"name": "Foo", "db": "one"}
+
+        scoped_path = supmod._handle_resources_read(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "resources/read",
+                "params": {"uri": "ida://db/one/idb/metadata"},
+            }
+        )
+        assert scoped_path is not None
+        assert scoped_path["result"]["contents"][0]["uri"] == "ida://db/one/idb/metadata"
+        assert json.loads(scoped_path["result"]["contents"][0]["text"]) == {"session": "one"}
+
+        # Unknown resource on worker -> -32002 with original requested URI in data.uri
+        missing_res = supmod._handle_resources_read(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "resources/read",
+                "params": {"uri": "ida://does-not-exist?database=one"},
+            }
+        )
+        assert missing_res is not None
+        assert missing_res["error"]["code"] == -32002
+        assert missing_res["error"]["data"]["uri"] == "ida://does-not-exist?database=one"
+
+        # Missing database -> -32002 with data.uri
+        missing_db = supmod._handle_resources_read(
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "resources/read",
+                "params": {"uri": "ida://idb/metadata?database=ghost"},
+            }
+        )
+        assert missing_db is not None
+        assert missing_db["error"]["code"] == -32002
+        assert missing_db["error"]["data"]["uri"] == "ida://idb/metadata?database=ghost"
+
+        # Empty explicit ?database= -> -32002 with data.uri (does not fall back)
+        empty_db = supmod._handle_resources_read(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "resources/read",
+                "params": {"uri": "ida://idb/metadata?database="},
+            }
+        )
+        assert empty_db is not None
+        assert empty_db["error"]["code"] == -32002
+        assert empty_db["error"]["data"]["uri"] == "ida://idb/metadata?database="
+
+        # Transport error after dispatch -> -32002 and NO auto-retry
+        calls_before = len(sup.read_calls)
+        sup.fail_next = True
+        failed_rpc = supmod._handle_resources_read(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "resources/read",
+                "params": {"uri": "ida://idb/metadata?database=one"},
+            }
+        )
+        assert failed_rpc is not None
+        assert failed_rpc["error"]["code"] == -32002
+        assert failed_rpc["error"]["data"]["uri"] == "ida://idb/metadata?database=one"
+        assert len(sup.read_calls) == calls_before + 1
+
+        # Multiple open sessions: unscoped URI is ambiguous (-32002), explicit ?database= routes cleanly
+        sup.open_session(str(sample2), session_id="two")
+        ambiguous = supmod._handle_resources_read(
+            {"jsonrpc": "2.0", "id": 11, "method": "resources/read", "params": {"uri": "ida://idb/metadata"}}
+        )
+        assert ambiguous is not None
+        assert ambiguous["error"]["code"] == -32002
+        assert ambiguous["error"]["data"]["uri"] == "ida://idb/metadata"
+
+        routed_two = supmod._handle_resources_read(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "resources/read",
+                "params": {"uri": "ida://idb/metadata?database=two"},
+            }
+        )
+        assert routed_two is not None
+        assert json.loads(routed_two["result"]["contents"][0]["text"]) == {"session": "two"}
+    finally:
+        supmod.supervisor = old_supervisor
+
+

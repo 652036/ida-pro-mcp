@@ -288,6 +288,131 @@ class HttpSessionManagementTests(unittest.TestCase):
         self.assertEqual(response.getheader("Content-Length"), "0")
         self.assertEqual(body, b"")
 
+    def test_options_preflight_advertises_delete_method(self):
+        connection = http.client.HTTPConnection(
+            self.harness.host, self.harness.port, timeout=2
+        )
+        try:
+            connection.request(
+                "OPTIONS",
+                "/mcp",
+                headers={
+                    "Origin": "http://localhost:3000",
+                    "Access-Control-Request-Method": "DELETE",
+                },
+            )
+            response = connection.getresponse()
+            response.read()
+            allow_methods = response.getheader("Access-Control-Allow-Methods") or ""
+        finally:
+            connection.close()
+
+        self.assertEqual(response.status, 200)
+        methods = {m.strip().upper() for m in allow_methods.split(",")}
+        self.assertIn("DELETE", methods)
+
+    def test_delete_mcp_session_lifecycle_and_validation(self):
+        _, hdrs, _ = self.harness.post_jsonrpc(
+            "initialize",
+            params={
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "delete-test", "version": "1.0"},
+            },
+        )
+        session_id = next((hdrs[k] for k in hdrs if k.lower() == "mcp-session-id"), None)
+        self.assertTrue(session_id)
+        self.assertTrue(self.harness.server.has_http_session(session_id))
+        self.assertEqual(
+            self.harness.server.get_http_session_protocol(session_id), "2025-03-26"
+        )
+
+        # Valid DELETE /mcp removes session and returns 204 with CORS header
+        conn = http.client.HTTPConnection(self.harness.host, self.harness.port, timeout=2)
+        try:
+            conn.request(
+                "DELETE",
+                "/mcp",
+                headers={
+                    "Mcp-Session-Id": session_id,
+                    "Origin": "http://localhost:3000",
+                },
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+            self.assertEqual(resp.status, 204)
+            self.assertEqual(body, b"")
+            self.assertEqual(
+                resp.getheader("Access-Control-Allow-Origin"), "http://localhost:3000"
+            )
+        finally:
+            conn.close()
+
+        self.assertFalse(self.harness.server.has_http_session(session_id))
+        self.assertIsNone(self.harness.server.get_http_session_protocol(session_id))
+
+        # Second DELETE /mcp with the same session ID returns 404
+        conn = http.client.HTTPConnection(self.harness.host, self.harness.port, timeout=2)
+        try:
+            conn.request("DELETE", "/mcp", headers={"Mcp-Session-Id": session_id})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 404)
+        finally:
+            conn.close()
+
+        # Missing Mcp-Session-Id returns 400
+        conn = http.client.HTTPConnection(self.harness.host, self.harness.port, timeout=2)
+        try:
+            conn.request("DELETE", "/mcp")
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+        finally:
+            conn.close()
+
+        # Unknown path returns 404
+        conn = http.client.HTTPConnection(self.harness.host, self.harness.port, timeout=2)
+        try:
+            conn.request("DELETE", "/other", headers={"Mcp-Session-Id": "abc"})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 404)
+        finally:
+            conn.close()
+
+        # Unexpected body returns 400
+        conn = http.client.HTTPConnection(self.harness.host, self.harness.port, timeout=2)
+        try:
+            conn.request(
+                "DELETE",
+                "/mcp",
+                body=b"unexpected",
+                headers={"Mcp-Session-Id": "abc"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 400)
+        finally:
+            conn.close()
+
+        # Disallowed Origin returns 403
+        conn = http.client.HTTPConnection(self.harness.host, self.harness.port, timeout=2)
+        try:
+            conn.request(
+                "DELETE",
+                "/mcp",
+                headers={
+                    "Mcp-Session-Id": "abc",
+                    "Origin": "https://evil.example",
+                },
+            )
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 403)
+        finally:
+            conn.close()
+
 
 class Http11TransportTests(unittest.TestCase):
     def test_rejects_missing_and_duplicate_host(self):

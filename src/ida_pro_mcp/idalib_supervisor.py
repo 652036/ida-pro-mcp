@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from threading import Event, RLock, local as thread_local
 from typing import Annotated, Any, TypedDict
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
 
 
 logger = logging.getLogger(__name__)
@@ -1851,11 +1851,19 @@ def _jsonrpc_result(
 
 
 def _jsonrpc_error(
-    request_id: Any, code: int, message: str, *, is_notification: bool = False
+    request_id: Any,
+    code: int,
+    message: str,
+    *,
+    data: Any = None,
+    is_notification: bool = False,
 ) -> dict | None:
     if is_notification:
         return None
-    return {"jsonrpc": "2.0", "error": {"code": code, "message": message}, "id": request_id}
+    error: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "error": error, "id": request_id}
 
 
 @mcp.tool
@@ -2109,20 +2117,97 @@ def _handle_tools_call(request_obj: dict[str, Any]) -> dict[str, Any] | None:
         )
 
 
+def _append_database_query(uri: str, database_expr: str) -> str:
+    sep = "&" if "?" in uri else "?"
+    return f"{uri}{sep}database={database_expr}"
+
+
+def _scope_worker_uri_template(uri: str) -> str:
+    if "{database}" in uri or "database=" in uri:
+        return uri
+    return _append_database_query(uri, "{database}")
+
+
+def _parse_worker_resource_uri(uri: str) -> tuple[str | None, str | None]:
+    """Parse a supervisor resource URI into (database_id | None, worker_uri | None).
+
+    Supports:
+    - ``ida://idb/metadata?database=<session_id>``
+    - ``ida://struct/Foo?database=<session_id>``
+    - ``ida://db/<session_id>/idb/metadata``
+    - Unscoped worker URIs such as ``ida://idb/metadata`` (database=None)
+    Returns ``(None, None)`` if the URI is not a valid ``ida://`` URI.
+    """
+    parsed = urlparse(uri)
+    if parsed.scheme != "ida":
+        return None, None
+
+    database: str | None = None
+    remaining_query: list[tuple[str, str]] = []
+    if parsed.query:
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+            if key == "database" and database is None:
+                database = value
+            else:
+                remaining_query.append((key, value))
+
+    netloc = parsed.netloc
+    path = parsed.path
+    if netloc == "db":
+        parts = path.lstrip("/").split("/", 2)
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            return None, None
+        path_db = unquote(parts[0])
+        if database is None:
+            database = path_db
+        netloc = parts[1]
+        path = f"/{parts[2]}" if len(parts) == 3 else ""
+
+    if not netloc:
+        return None, None
+
+    worker_uri = urlunparse(
+        (
+            parsed.scheme,
+            netloc,
+            path,
+            parsed.params,
+            urlencode(remaining_query) if remaining_query else "",
+            parsed.fragment,
+        )
+    )
+    return database, worker_uri
+
+
 def _handle_resources_list(request_obj: dict[str, Any]) -> dict[str, Any] | None:
     if "id" not in request_obj:
         return None
     sup = _require_supervisor()
     local = mcp._mcp_resources_list().get("resources", [])
-    try:
-        worker = sup.worker_resources("resources/list")
-    except Exception as e:
-        logger.warning(
-            "Worker resource discovery unavailable (%s); returning local supervisor resources only",
-            e,
-        )
-        worker = []
-    return _jsonrpc_result(request_obj.get("id"), {"resources": local + worker})
+    with sup._lock:
+        session_ids = list(sup.sessions.keys())
+    scoped_worker: list[dict[str, Any]] = []
+    if session_ids:
+        try:
+            worker = sup.worker_resources("resources/list")
+        except Exception as e:
+            logger.warning(
+                "Worker resource discovery unavailable (%s); returning local supervisor resources only",
+                e,
+            )
+            worker = []
+        for session_id in session_ids:
+            encoded_db = quote(session_id, safe="")
+            for res in worker:
+                if not isinstance(res, dict):
+                    continue
+                uri = res.get("uri")
+                if not isinstance(uri, str) or not uri:
+                    continue
+                entry = dict(res)
+                entry["uri"] = _append_database_query(uri, encoded_db)
+                scoped_worker.append(entry)
+    return _jsonrpc_result(request_obj.get("id"), {"resources": local + scoped_worker})
 
 
 def _handle_resource_templates_list(request_obj: dict[str, Any]) -> dict[str, Any] | None:
@@ -2130,15 +2215,47 @@ def _handle_resource_templates_list(request_obj: dict[str, Any]) -> dict[str, An
         return None
     sup = _require_supervisor()
     local = mcp._mcp_resource_templates_list().get("resourceTemplates", [])
+    scoped_templates: list[dict[str, Any]] = []
     try:
-        worker = sup.worker_resources("resources/templates/list")
+        worker_static = sup.worker_resources("resources/list")
     except Exception as e:
         logger.warning(
-            "Worker resource template discovery unavailable (%s); returning local supervisor templates only",
+            "Worker resource discovery unavailable (%s); skipping static worker resource templates",
             e,
         )
-        worker = []
-    return _jsonrpc_result(request_obj.get("id"), {"resourceTemplates": local + worker})
+        worker_static = []
+    for res in worker_static:
+        if not isinstance(res, dict):
+            continue
+        uri = res.get("uri")
+        if not isinstance(uri, str) or not uri:
+            continue
+        entry = dict(res)
+        entry.pop("uri", None)
+        entry["uriTemplate"] = _scope_worker_uri_template(uri)
+        scoped_templates.append(entry)
+
+    try:
+        worker_templates = sup.worker_resources("resources/templates/list")
+    except Exception as e:
+        logger.warning(
+            "Worker resource template discovery unavailable (%s); returning available templates only",
+            e,
+        )
+        worker_templates = []
+    for tmpl in worker_templates:
+        if not isinstance(tmpl, dict):
+            continue
+        uri_template = tmpl.get("uriTemplate")
+        if not isinstance(uri_template, str) or not uri_template:
+            continue
+        entry = dict(tmpl)
+        entry["uriTemplate"] = _scope_worker_uri_template(uri_template)
+        scoped_templates.append(entry)
+
+    return _jsonrpc_result(
+        request_obj.get("id"), {"resourceTemplates": local + scoped_templates}
+    )
 
 
 def _handle_resources_read(request_obj: dict[str, Any]) -> dict[str, Any] | None:
@@ -2162,13 +2279,126 @@ def _handle_resources_read(request_obj: dict[str, Any]) -> dict[str, Any] | None
         )
     if uri == "ida://databases":
         return _original_dispatch(request_obj)
-    return _jsonrpc_error(
-        request_id,
-        -32001,
-        f"Resource '{uri}' is not routable from idalib-mcp. "
-        "Use tools with an explicit database= argument instead.",
-        is_notification=is_notification,
-    )
+
+    sup = supervisor
+    if sup is None:
+        return _jsonrpc_error(
+            request_id,
+            -32002,
+            f"idalib supervisor not initialized for resource '{uri}'",
+            data={"uri": uri},
+            is_notification=is_notification,
+        )
+    database, worker_uri = _parse_worker_resource_uri(uri)
+    if worker_uri is None or (database is not None and not database):
+        return _jsonrpc_error(
+            request_id,
+            -32002,
+            f"Resource not found: {uri}",
+            data={"uri": uri},
+            is_notification=is_notification,
+        )
+
+    if database is not None:
+        target_db = database
+    else:
+        with sup._lock:
+            open_ids = list(sup.sessions.keys())
+        if len(open_ids) == 1:
+            target_db = open_ids[0]
+        elif not open_ids:
+            return _jsonrpc_error(
+                request_id,
+                -32002,
+                f"No open database session available for resource '{uri}'. "
+                "Open a binary with idb_open first.",
+                data={"uri": uri},
+                is_notification=is_notification,
+            )
+        else:
+            return _jsonrpc_error(
+                request_id,
+                -32002,
+                f"Multiple database sessions are open ({', '.join(sorted(open_ids))}). "
+                f"Specify ?database=<session_id> in '{uri}'.",
+                data={"uri": uri},
+                is_notification=is_notification,
+            )
+
+    try:
+        session = sup.peek_session(target_db)
+        if session.backend == "worker" and sup._process_exited(session):
+            with sup._lock:
+                session.last_healthy_at = None
+            session = sup.resolve_session(target_db)
+    except Exception as e:
+        return _jsonrpc_error(
+            request_id,
+            -32002,
+            str(e),
+            data={"uri": uri},
+            is_notification=is_notification,
+        )
+
+    forwarded_params = dict(params)
+    forwarded_params["uri"] = worker_uri
+    forwarded = dict(request_obj)
+    forwarded["params"] = forwarded_params
+
+    timeout = WORKER_CALL_TIMEOUT_SEC or None
+    try:
+        result = sup._worker_rpc(session, forwarded, timeout=timeout)
+        with sup._lock:
+            session.unresponsive_since = None
+            session.last_healthy_at = time.monotonic()
+            session.last_accessed = datetime.now()
+    except socket.timeout:
+        with sup._lock:
+            sup._record_health_state(session, "busy")
+        return _jsonrpc_error(
+            request_id,
+            -32002,
+            f"Worker for session '{target_db}' timed out reading resource '{uri}'",
+            data={"uri": uri},
+            is_notification=is_notification,
+        )
+    except (ConnectionError, OSError, http.client.HTTPException) as transport_err:
+        with sup._lock:
+            session.last_healthy_at = None
+        return _jsonrpc_error(
+            request_id,
+            -32002,
+            f"Failed to read resource '{uri}' from session '{target_db}': {transport_err}",
+            data={"uri": uri},
+            is_notification=is_notification,
+        )
+    except Exception as e:
+        return _jsonrpc_error(
+            request_id,
+            -32002,
+            f"Failed to read resource '{uri}' from session '{target_db}': {e}",
+            data={"uri": uri},
+            is_notification=is_notification,
+        )
+
+    if is_notification:
+        return None
+    if isinstance(result, dict):
+        if "result" in result and isinstance(result["result"], dict):
+            contents = result["result"].get("contents")
+            if isinstance(contents, list):
+                for item in contents:
+                    if isinstance(item, dict) and item.get("uri") == worker_uri:
+                        item["uri"] = uri
+        elif "error" in result and isinstance(result["error"], dict):
+            err = result["error"]
+            if err.get("code") == -32002:
+                err_data = err.get("data")
+                if isinstance(err_data, dict):
+                    err_data["uri"] = uri
+                else:
+                    err["data"] = {"uri": uri}
+    return result
 
 
 def dispatch_supervisor(request: dict | str | bytes | bytearray) -> dict | None:
