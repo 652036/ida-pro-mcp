@@ -528,12 +528,51 @@ def test_force_recompile_single_function():
 
 @test()
 def test_force_recompile_no_args_means_all():
-    """force_recompile() with no items invalidates every function."""
+    """force_recompile() with no items clears all cached cfuncs with compact summary."""
     result = force_recompile()
     assert "summary" in result
     assert result["summary"]["all"] is True
     assert result["summary"]["total"] >= 1
     assert result["summary"]["ok"] == result["summary"]["total"]
+    assert result["summary"]["failed"] == 0
+    assert result["results"] == []
+
+
+@test()
+def test_force_recompile_empty_list_means_all():
+    """force_recompile([]) clears all cached cfuncs with compact summary."""
+    result = force_recompile([])
+    assert "summary" in result
+    assert result["summary"]["all"] is True
+    assert result["summary"]["total"] >= 1
+    assert result["summary"]["ok"] == result["summary"]["total"]
+    assert result["summary"]["failed"] == 0
+    assert result["results"] == []
+
+
+@test()
+def test_force_recompile_all_uses_clear_cached_cfuncs_without_scanning_functions():
+    """force_recompile() calls clear_cached_cfuncs once and never iterates idautils.Functions()."""
+    from unittest.mock import patch
+
+    from .. import api_modify
+
+    with (
+        patch.object(api_modify.ida_hexrays, "clear_cached_cfuncs") as mock_clear,
+        patch.object(
+            api_modify.idautils,
+            "Functions",
+            side_effect=AssertionError("idautils.Functions() must not be called"),
+        ) as mock_functions,
+    ):
+        result = force_recompile()
+
+    mock_clear.assert_called_once_with()
+    mock_functions.assert_not_called()
+    assert result["summary"]["all"] is True
+    assert result["summary"]["ok"] == result["summary"]["total"]
+    assert result["summary"]["failed"] == 0
+    assert result["results"] == []
 
 
 @test()
