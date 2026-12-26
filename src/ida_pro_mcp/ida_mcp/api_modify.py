@@ -1201,7 +1201,7 @@ class ForceRecompileBatchResult(TypedDict):
 def force_recompile(
     items: Annotated[
         list[ForceRecompileOp] | ForceRecompileOp | None,
-        "List of {addr: function-entry-EA} ops, or a single op. Omit / pass empty list to recompile every function.",
+        "List of {addr: function-entry-EA} ops, or a single op. Omit / pass empty list to clear the entire Hex-Rays cache in O(1).",
     ] = None,
 ) -> ForceRecompileBatchResult:
     """Invalidate the Hex-Rays decompile cache for one or more functions.
@@ -1209,6 +1209,10 @@ def force_recompile(
     Use after `set_type`, `rename` (especially of locals), `set_op_type`, or
     `make_data` so the next `decompile` call regenerates fresh pseudocode
     instead of returning a cached, stale view.
+
+    When `items` is omitted or empty, clears the entire Hex-Rays cfunc cache
+    in O(1) via `ida_hexrays.clear_cached_cfuncs()` without iterating every
+    function in the IDB, returning `results=[]` and `summary.all=True`.
     """
     targets: list[int] = []
     invalidate_all = False
@@ -1221,19 +1225,40 @@ def force_recompile(
         invalidate_all = True
 
     if invalidate_all:
-        targets = list(idautils.Functions())
-    else:
-        for item in items or []:
-            addr_str = item.get("addr") if isinstance(item, dict) else None
-            if not addr_str:
-                continue
-            try:
-                ea = parse_address(addr_str)
-                func = ida_funcs.get_func(ea)
-                if func is not None:
-                    targets.append(func.start_ea)
-            except Exception:
-                pass
+        total = int(ida_funcs.get_func_qty())
+        try:
+            ida_hexrays.clear_cached_cfuncs()
+        except Exception as e:
+            return {
+                "summary": {
+                    "total": total,
+                    "ok": 0,
+                    "failed": total,
+                    "all": True,
+                },
+                "results": [{"addr": "*", "ok": False, "error": str(e)}],
+            }
+        return {
+            "summary": {
+                "total": total,
+                "ok": total,
+                "failed": 0,
+                "all": True,
+            },
+            "results": [],
+        }
+
+    for item in items or []:
+        addr_str = item.get("addr") if isinstance(item, dict) else None
+        if not addr_str:
+            continue
+        try:
+            ea = parse_address(addr_str)
+            func = ida_funcs.get_func(ea)
+            if func is not None:
+                targets.append(func.start_ea)
+        except Exception:
+            pass
 
     results: list[ForceRecompileResult] = []
     for ea in targets:
@@ -1252,7 +1277,7 @@ def force_recompile(
             "total": len(results),
             "ok": sum(1 for r in results if r.get("ok")),
             "failed": sum(1 for r in results if not r.get("ok")),
-            "all": invalidate_all,
+            "all": False,
         },
         "results": results,
     }

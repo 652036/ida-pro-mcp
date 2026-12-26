@@ -528,12 +528,15 @@ def test_force_recompile_single_function():
 
 @test()
 def test_force_recompile_no_args_means_all():
-    """force_recompile() with no items invalidates every function."""
-    result = force_recompile()
-    assert "summary" in result
-    assert result["summary"]["all"] is True
-    assert result["summary"]["total"] >= 1
-    assert result["summary"]["ok"] == result["summary"]["total"]
+    """force_recompile() and force_recompile([]) clear the cache in O(1) with results == []."""
+    for arg in (None, []):
+        result = force_recompile() if arg is None else force_recompile(arg)
+        assert "summary" in result
+        assert result["summary"]["all"] is True
+        assert result["summary"]["total"] >= 1
+        assert result["summary"]["ok"] == result["summary"]["total"]
+        assert result["summary"]["failed"] == 0
+        assert result["results"] == []
 
 
 @test()

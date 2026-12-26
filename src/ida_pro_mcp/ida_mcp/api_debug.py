@@ -930,19 +930,22 @@ def dbg_stacktrace() -> list[StackFrameInfo]:
 
 
 _DEFAULT_MAX_DBG_READ_BYTES = 1024 * 1024  # 1 MiB
+_DEFAULT_MAX_DBG_BATCH_ITEMS = 256
+
+
+def _get_dbg_int_limit(env_name: str, default: int) -> int:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
 
 
 def _get_max_dbg_read_bytes() -> int:
-    import os
-
-    raw = os.environ.get("IDA_MCP_MAX_DBG_READ_BYTES", "").strip()
-    if not raw:
-        return _DEFAULT_MAX_DBG_READ_BYTES
-    try:
-        val = int(raw)
-        return val if val > 0 else _DEFAULT_MAX_DBG_READ_BYTES
-    except ValueError:
-        return _DEFAULT_MAX_DBG_READ_BYTES
+    return _get_dbg_int_limit("IDA_MCP_MAX_DBG_READ_BYTES", _DEFAULT_MAX_DBG_READ_BYTES)
 
 
 @ext("dbg")
@@ -958,8 +961,18 @@ def dbg_read(
     """Read debuggee memory from one or more regions."""
 
     regions = normalize_dict_list(regions)
+    max_batch_items = _get_dbg_int_limit(
+        "IDA_MCP_MAX_BATCH_ITEMS", _DEFAULT_MAX_DBG_BATCH_ITEMS
+    )
+    if len(regions) > max_batch_items:
+        raise IDAError(
+            f"Batch size {len(regions)} exceeds maximum {max_batch_items} items "
+            "(configure via IDA_MCP_MAX_BATCH_ITEMS)"
+        )
     dbg_ensure_active()
     max_read_bytes = _get_max_dbg_read_bytes()
+    max_batch_bytes = _get_dbg_int_limit("IDA_MCP_MAX_BATCH_READ_BYTES", max_read_bytes)
+    total_bytes_read = 0
     results = []
 
     for region in regions:
@@ -973,9 +986,16 @@ def dbg_read(
                     f"Requested size {size} exceeds maximum {max_read_bytes} bytes "
                     "(configure via IDA_MCP_MAX_DBG_READ_BYTES)"
                 )
+            if total_bytes_read + size > max_batch_bytes:
+                raise ValueError(
+                    f"Cumulative read size {total_bytes_read + size} exceeds batch maximum "
+                    f"{max_batch_bytes} bytes "
+                    "(configure via IDA_MCP_MAX_DBG_READ_BYTES / IDA_MCP_MAX_BATCH_READ_BYTES)"
+                )
 
             data = idaapi.dbg_read_memory(addr, size)
             if data:
+                total_bytes_read += len(data)
                 results.append(
                     {
                         "addr": region["addr"],

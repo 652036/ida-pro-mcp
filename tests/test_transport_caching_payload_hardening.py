@@ -527,6 +527,240 @@ class BoundedReadsAndOutputCacheTests(unittest.TestCase):
         self.assertLessEqual(dumps_calls, 3)
         self.assertLessEqual(len(orig_dumps(preview)), rpc.OUTPUT_LIMIT_PREVIEW_MAX_CHARS)
 
+    def test_memory_and_debug_cumulative_batch_limits(self):
+        with _mocked_ida_env() as stubs:
+            read_calls = 0
+            dbg_read_calls = 0
+            str_calls = 0
+
+            def fake_get_bytes(ea, sz, *args):
+                nonlocal read_calls
+                read_calls += 1
+                return b"\x41" * sz
+
+            def fake_dbg_read(ea, sz):
+                nonlocal dbg_read_calls
+                dbg_read_calls += 1
+                return b"\x90" * sz
+
+            def fake_strlit(ea, length, strtype):
+                nonlocal str_calls
+                str_calls += 1
+                return b"A" * 20
+
+            stubs["ida_bytes"].get_bytes = fake_get_bytes
+            stubs["ida_bytes"].is_loaded = lambda ea: True
+            stubs["ida_bytes"].has_any_name = lambda ea: True
+            stubs["ida_bytes"].get_item_size = lambda ea: 16
+            stubs["ida_nalt"].get_tinfo = lambda tif, ea: False
+            stubs["ida_typeinf"].tinfo_t = lambda: object()
+            stubs["idaapi"].BADADDR = 0xFFFFFFFFFFFFFFFF
+            stubs["idaapi"].get_strlit_contents = fake_strlit
+            stubs["idaapi"].get_name_ea = lambda _from, name: 0x2000
+            stubs["ida_idd"].get_dbg = lambda: object()
+            stubs["ida_dbg"].is_debugger_on = lambda: True
+            stubs["idaapi"].dbg_read_memory = fake_dbg_read
+
+            api_memory = importlib.import_module("ida_pro_mcp.ida_mcp.api_memory")
+            api_debug = importlib.import_module("ida_pro_mcp.ida_mcp.api_debug")
+            sync = importlib.import_module("ida_pro_mcp.ida_mcp.sync")
+
+            # Batch item cap enforced up front across get_bytes (including size==0),
+            # get_string, get_int, get_global_value, and dbg_read
+            with patch.dict(os.environ, {"IDA_MCP_MAX_BATCH_ITEMS": "2"}):
+                with self.assertRaises(sync.IDAError):
+                    api_memory.get_bytes.__wrapped__(
+                        [{"addr": "0x1000", "size": 0}] * 3
+                    )
+                with self.assertRaises(sync.IDAError):
+                    api_memory.get_string.__wrapped__(["0x1000", "0x1010", "0x1020"])
+                with self.assertRaises(sync.IDAError):
+                    api_memory.get_int.__wrapped__(
+                        [{"addr": "0x1000", "ty": "u32"}] * 3
+                    )
+                with self.assertRaises(sync.IDAError):
+                    api_memory.get_global_value.__wrapped__(["0x1000", "0x1010", "0x1020"])
+                with self.assertRaises(sync.IDAError):
+                    api_debug.dbg_read.__wrapped__(
+                        [{"addr": "0x1000", "size": 0}] * 3
+                    )
+
+            # Cumulative byte budget in get_bytes stops later items before IDA read
+            read_calls = 0
+            with patch.dict(
+                os.environ,
+                {"IDA_MCP_MAX_READ_BYTES": "16", "IDA_MCP_MAX_BATCH_READ_BYTES": "20"},
+            ):
+                res = api_memory.get_bytes.__wrapped__(
+                    [
+                        {"addr": "0x1000", "size": 12},
+                        {"addr": "0x1010", "size": 12},
+                    ]
+                )
+                self.assertEqual(read_calls, 1)
+                self.assertIsNotNone(res[0]["data"])
+                self.assertIn("exceeds batch maximum 20", res[1]["error"])
+
+            # Cumulative string byte budget in get_string
+            str_calls = 0
+            with patch.dict(
+                os.environ,
+                {"IDA_MCP_MAX_STRING_BYTES": "20", "IDA_MCP_MAX_BATCH_READ_BYTES": "30"},
+            ):
+                sres = api_memory.get_string.__wrapped__(["0x1000", "0x1020", "0x1040"])
+                self.assertEqual(sres[0]["value"], "A" * 20)
+                self.assertIn("exceeds batch maximum 30", sres[1]["error"])
+                self.assertIn("exceeds batch maximum 30", sres[2]["error"])
+
+            # Cumulative byte budget in get_global_value
+            read_calls = 0
+            with patch.dict(
+                os.environ,
+                {"IDA_MCP_MAX_GLOBAL_BYTES": "32", "IDA_MCP_MAX_BATCH_READ_BYTES": "24"},
+            ):
+                gres = api_memory.get_global_value.__wrapped__(["0x1000", "0x1010"])
+                self.assertEqual(read_calls, 1)
+                self.assertIsNotNone(gres[0]["value"])
+                self.assertIn("exceeds batch maximum 24", gres[1]["error"])
+
+            # Cumulative byte budget in dbg_read defaults to IDA_MCP_MAX_DBG_READ_BYTES
+            dbg_read_calls = 0
+            with patch.dict(os.environ, {"IDA_MCP_MAX_DBG_READ_BYTES": "16"}):
+                os.environ.pop("IDA_MCP_MAX_BATCH_READ_BYTES", None)
+                dres = api_debug.dbg_read.__wrapped__(
+                    [
+                        {"addr": "0x1000", "size": 10},
+                        {"addr": "0x1010", "size": 10},
+                    ]
+                )
+                self.assertEqual(dbg_read_calls, 1)
+                self.assertEqual(dres[0]["size"], 10)
+                self.assertIn("exceeds batch maximum 16", dres[1]["error"])
+
+            # Invalid / non-positive env vars fall back to defaults cleanly
+            with patch.dict(
+                os.environ,
+                {
+                    "IDA_MCP_MAX_BATCH_ITEMS": "0",
+                    "IDA_MCP_MAX_BATCH_READ_BYTES": "-5",
+                    "IDA_MCP_MAX_READ_BYTES": "invalid",
+                },
+            ):
+                res_ok = api_memory.get_bytes.__wrapped__({"addr": "0x1000", "size": 4})
+                self.assertNotIn("error", res_ok[0])
+
+    def test_global_preview_caps_and_span_based_bss_scanning(self):
+        with _mocked_ida_env() as stubs:
+            api_memory = importlib.import_module("ida_pro_mcp.ida_mcp.api_memory")
+            utils = importlib.import_module("ida_pro_mcp.ida_mcp.utils")
+
+            # 1) Small global is byte-for-byte identical (no truncation suffix)
+            stubs["ida_bytes"].has_any_name = lambda ea: True
+            stubs["ida_bytes"].get_item_size = lambda ea: 10
+            stubs["ida_bytes"].get_bytes = lambda ea, sz, *args: bytes(range(sz))
+            stubs["ida_bytes"].is_loaded = lambda ea: True
+            stubs["ida_nalt"].get_tinfo = lambda tif, ea: False
+            stubs["ida_typeinf"].tinfo_t = lambda: object()
+
+            with patch.dict(os.environ, {"IDA_MCP_MAX_GLOBAL_BYTES": "16"}):
+                small_val = api_memory.get_global_variable_value_internal(0x1000)
+                self.assertEqual(small_val, " ".join(hex(b) for b in range(10)))
+                self.assertNotIn("truncated", small_val)
+
+            # 2) Large global clamps read size before read_bytes_bss_safe and appends suffix
+            requested_sizes = []
+
+            def recording_get_bytes(ea, sz, *args):
+                requested_sizes.append(sz)
+                return b"\x01" * sz
+
+            stubs["ida_bytes"].get_bytes = recording_get_bytes
+            stubs["ida_bytes"].get_item_size = lambda ea: 100000
+            with patch.dict(os.environ, {"IDA_MCP_MAX_GLOBAL_BYTES": "16"}):
+                big_val = api_memory.get_global_variable_value_internal(0x1000)
+                self.assertEqual(requested_sizes, [16])
+                self.assertIn("showing 16 of 100000 bytes", big_val)
+                self.assertIn("get_bytes", big_val)
+
+            # 3) char[] global applies IDA_MCP_MAX_STRING_BYTES before decoding
+            class _CharElem:
+                def is_decl_char(self):
+                    return True
+
+            class _CharArrayTinfo:
+                def get_size(self):
+                    return 0
+
+                def is_array(self):
+                    return True
+
+                def get_array_element(self):
+                    return _CharElem()
+
+            stubs["ida_nalt"].get_tinfo = lambda tif, ea: True
+            stubs["ida_typeinf"].tinfo_t = _CharArrayTinfo
+            stubs["idaapi"].get_strlit_contents = lambda ea, length, strtype: b"Z" * 200
+            with patch.dict(os.environ, {"IDA_MCP_MAX_STRING_BYTES": "12"}):
+                str_global = api_memory.get_global_variable_value_internal(0x2000)
+                self.assertTrue(str_global.startswith('"' + ("Z" * 12) + '"'))
+                self.assertIn("truncated to 12 bytes", str_global)
+
+            # 4) Span-based read_bytes_bss_safe keeps is_loaded bounded on 64 KiB .bss
+            # and mixed .data/.bss ranges
+            stubs["idaapi"].BADADDR = 0xFFFFFFFFFFFFFFFF
+            is_loaded_calls = 0
+
+            # Pure 64 KiB .bss range [0x10000, 0x20000)
+            def bss_is_loaded(ea):
+                nonlocal is_loaded_calls
+                is_loaded_calls += 1
+                return False
+
+            stubs["ida_bytes"].is_loaded = bss_is_loaded
+            stubs["ida_bytes"].get_bytes = lambda ea, sz, *args: None
+            stubs["ida_bytes"].next_inited = lambda ea, maxea: stubs["idaapi"].BADADDR
+            pure_bss = utils.read_bytes_bss_safe(0x10000, 65536)
+            self.assertEqual(len(pure_bss), 65536)
+            self.assertEqual(pure_bss, b"\x00" * 65536)
+            self.assertLessEqual(is_loaded_calls, 2)
+
+            # Mixed .data/.bss: loaded [0x10000, 0x10100) and [0x18000, 0x18080),
+            # unloaded everywhere else in [0x10000, 0x20000)
+            is_loaded_calls = 0
+            loaded_ranges = [(0x10000, 0x10100), (0x18000, 0x18080)]
+
+            def mixed_is_loaded(ea):
+                nonlocal is_loaded_calls
+                is_loaded_calls += 1
+                return any(lo <= ea < hi for lo, hi in loaded_ranges)
+
+            def mixed_get_bytes(ea, sz, *args):
+                if args:
+                    return None
+                for lo, hi in loaded_ranges:
+                    if lo <= ea and ea + sz <= hi:
+                        return bytes((0xAA if lo == 0x10000 else 0xBB) for _ in range(sz))
+                return None
+
+            def mixed_next_inited(ea, maxea):
+                for lo, hi in loaded_ranges:
+                    if ea < lo < maxea:
+                        return lo
+                    if lo <= ea < hi and ea + 1 < hi:
+                        return ea + 1
+                return stubs["idaapi"].BADADDR
+
+            stubs["ida_bytes"].is_loaded = mixed_is_loaded
+            stubs["ida_bytes"].get_bytes = mixed_get_bytes
+            stubs["ida_bytes"].next_inited = mixed_next_inited
+            mixed = utils.read_bytes_bss_safe(0x10000, 65536)
+            self.assertEqual(len(mixed), 65536)
+            self.assertEqual(mixed[:0x100], b"\xAA" * 0x100)
+            self.assertEqual(mixed[0x100:0x8000], b"\x00" * (0x8000 - 0x100))
+            self.assertEqual(mixed[0x8000:0x8080], b"\xBB" * 0x80)
+            self.assertEqual(mixed[0x8080:], b"\x00" * (65536 - 0x8080))
+            self.assertLessEqual(is_loaded_calls, 10)
+
 
 if __name__ == "__main__":
     unittest.main()

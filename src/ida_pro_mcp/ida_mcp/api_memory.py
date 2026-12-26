@@ -11,7 +11,7 @@ import ida_bytes
 import idaapi
 
 from .rpc import tool
-from .sync import idasync
+from .sync import IDAError, idasync
 from .utils import (
     IntRead,
     IntWrite,
@@ -68,6 +68,8 @@ class IntWriteResult(TypedDict):
 
 _DEFAULT_MAX_READ_BYTES = 1024 * 1024  # 1 MiB
 _DEFAULT_MAX_STRING_BYTES = 65536  # 64 KiB
+_DEFAULT_MAX_GLOBAL_BYTES = 8192  # 8 KiB (formatted hex stays below 50k chars)
+_DEFAULT_MAX_BATCH_ITEMS = 256
 
 
 def _get_memory_limit(env_name: str, default: int) -> int:
@@ -83,6 +85,14 @@ def _get_memory_limit(env_name: str, default: int) -> int:
         return default
 
 
+def _check_batch_item_limit(count: int, max_batch_items: int) -> None:
+    if count > max_batch_items:
+        raise IDAError(
+            f"Batch size {count} exceeds maximum {max_batch_items} items "
+            "(configure via IDA_MCP_MAX_BATCH_ITEMS)"
+        )
+
+
 @tool
 @idasync
 def get_bytes(
@@ -95,7 +105,12 @@ def get_bytes(
     if isinstance(regions, dict):
         regions = [regions]
 
+    max_batch_items = _get_memory_limit("IDA_MCP_MAX_BATCH_ITEMS", _DEFAULT_MAX_BATCH_ITEMS)
+    _check_batch_item_limit(len(regions), max_batch_items)
+
     max_read_bytes = _get_memory_limit("IDA_MCP_MAX_READ_BYTES", _DEFAULT_MAX_READ_BYTES)
+    max_batch_bytes = _get_memory_limit("IDA_MCP_MAX_BATCH_READ_BYTES", max_read_bytes)
+    total_bytes_read = 0
     results = []
     for item in regions:
         addr = item.get("addr", "")
@@ -109,8 +124,14 @@ def get_bytes(
                     f"Requested size {size} exceeds maximum {max_read_bytes} bytes "
                     "(configure via IDA_MCP_MAX_READ_BYTES)"
                 )
+            if total_bytes_read + size > max_batch_bytes:
+                raise ValueError(
+                    f"Cumulative read size {total_bytes_read + size} exceeds batch maximum "
+                    f"{max_batch_bytes} bytes (configure via IDA_MCP_MAX_BATCH_READ_BYTES)"
+                )
             ea = parse_address(addr)
             raw = read_bytes_bss_safe(ea, size)
+            total_bytes_read += len(raw)
             data = " ".join(f"{x:#02x}" for x in raw)
             results.append({"addr": addr, "data": data})
         except Exception as e:
@@ -167,6 +188,9 @@ def get_int(
     if isinstance(queries, dict):
         queries = [queries]
 
+    max_batch_items = _get_memory_limit("IDA_MCP_MAX_BATCH_ITEMS", _DEFAULT_MAX_BATCH_ITEMS)
+    _check_batch_item_limit(len(queries), max_batch_items)
+
     results = []
     for item in queries:
         addr = item.get("addr", "")
@@ -197,11 +221,22 @@ def get_string(
 ) -> list[StringReadResult]:
     """Read strings from memory addresses"""
     addrs = normalize_list_input(addrs)
+    max_batch_items = _get_memory_limit("IDA_MCP_MAX_BATCH_ITEMS", _DEFAULT_MAX_BATCH_ITEMS)
+    _check_batch_item_limit(len(addrs), max_batch_items)
+
     max_string_bytes = _get_memory_limit("IDA_MCP_MAX_STRING_BYTES", _DEFAULT_MAX_STRING_BYTES)
+    max_read_bytes = _get_memory_limit("IDA_MCP_MAX_READ_BYTES", _DEFAULT_MAX_READ_BYTES)
+    max_batch_bytes = _get_memory_limit("IDA_MCP_MAX_BATCH_READ_BYTES", max_read_bytes)
+    total_bytes_read = 0
     results = []
 
     for addr in addrs:
         try:
+            if total_bytes_read >= max_batch_bytes:
+                raise ValueError(
+                    f"Cumulative string read size exceeds batch maximum {max_batch_bytes} bytes "
+                    "(configure via IDA_MCP_MAX_BATCH_READ_BYTES)"
+                )
             ea = parse_address(addr)
             raw = idaapi.get_strlit_contents(ea, -1, 0)
             if not raw:
@@ -212,6 +247,12 @@ def get_string(
             truncated = len(raw) > max_string_bytes
             if truncated:
                 raw = raw[:max_string_bytes]
+            if total_bytes_read + len(raw) > max_batch_bytes:
+                raise ValueError(
+                    f"Cumulative string read size {total_bytes_read + len(raw)} exceeds batch "
+                    f"maximum {max_batch_bytes} bytes (configure via IDA_MCP_MAX_BATCH_READ_BYTES)"
+                )
+            total_bytes_read += len(raw)
             value = raw.decode("utf-8", errors="replace")
             if truncated:
                 value += f"... [truncated to {max_string_bytes} bytes]"
@@ -222,11 +263,26 @@ def get_string(
     return results
 
 
-def get_global_variable_value_internal(ea: int) -> str:
+def _get_global_variable_value_with_size(
+    ea: int,
+    *,
+    max_global_bytes: int | None = None,
+    max_string_bytes: int | None = None,
+    remaining_budget: int | None = None,
+    max_batch_bytes: int | None = None,
+) -> tuple[str, int]:
     import ida_typeinf
     import ida_nalt
     import ida_bytes
-    from .sync import IDAError
+
+    if max_global_bytes is None:
+        max_global_bytes = _get_memory_limit(
+            "IDA_MCP_MAX_GLOBAL_BYTES", _DEFAULT_MAX_GLOBAL_BYTES
+        )
+    if max_string_bytes is None:
+        max_string_bytes = _get_memory_limit(
+            "IDA_MCP_MAX_STRING_BYTES", _DEFAULT_MAX_STRING_BYTES
+        )
 
     tif = ida_typeinf.tinfo_t()
     if not ida_nalt.get_tinfo(tif, ea):
@@ -240,15 +296,53 @@ def get_global_variable_value_internal(ea: int) -> str:
         size = tif.get_size()
 
     if size == 0 and tif.is_array() and tif.get_array_element().is_decl_char():
+        if remaining_budget is not None and remaining_budget <= 0:
+            raise ValueError(
+                f"Cumulative global read size exceeds batch maximum {max_batch_bytes} bytes "
+                "(configure via IDA_MCP_MAX_BATCH_READ_BYTES)"
+            )
         raw = idaapi.get_strlit_contents(ea, -1, 0)
         if not raw:
-            return '""'
+            return '""', 0
+        truncated = len(raw) > max_string_bytes
+        if truncated:
+            raw = raw[:max_string_bytes]
+        if remaining_budget is not None and len(raw) > remaining_budget:
+            raise ValueError(
+                f"Cumulative global read size exceeds batch maximum {max_batch_bytes} bytes "
+                "(configure via IDA_MCP_MAX_BATCH_READ_BYTES)"
+            )
         return_string = raw.decode("utf-8", errors="replace").strip()
-        return f'"{return_string}"'
+        if truncated:
+            return f'"{return_string}"... [truncated to {max_string_bytes} bytes]', len(raw)
+        return f'"{return_string}"', len(raw)
 
     if size in (1, 2, 4, 8):
-        return hex(read_int_bss_safe(ea, size))
-    return " ".join(hex(b) for b in read_bytes_bss_safe(ea, size))
+        if remaining_budget is not None and size > remaining_budget:
+            raise ValueError(
+                f"Cumulative global read size exceeds batch maximum {max_batch_bytes} bytes "
+                "(configure via IDA_MCP_MAX_BATCH_READ_BYTES)"
+            )
+        return hex(read_int_bss_safe(ea, size)), size
+
+    read_size = min(size, max_global_bytes)
+    if remaining_budget is not None and read_size > remaining_budget:
+        raise ValueError(
+            f"Cumulative global read size exceeds batch maximum {max_batch_bytes} bytes "
+            "(configure via IDA_MCP_MAX_BATCH_READ_BYTES)"
+        )
+    formatted = " ".join(hex(b) for b in read_bytes_bss_safe(ea, read_size))
+    if size > max_global_bytes:
+        formatted += (
+            f" ... [truncated: showing {read_size} of {size} bytes; "
+            "use get_bytes to read specific ranges or configure IDA_MCP_MAX_GLOBAL_BYTES]"
+        )
+    return formatted, read_size
+
+
+def get_global_variable_value_internal(ea: int) -> str:
+    value, _ = _get_global_variable_value_with_size(ea)
+    return value
 
 
 @tool
@@ -262,6 +356,14 @@ def get_global_value(
     from .utils import looks_like_address
 
     queries = normalize_list_input(queries)
+    max_batch_items = _get_memory_limit("IDA_MCP_MAX_BATCH_ITEMS", _DEFAULT_MAX_BATCH_ITEMS)
+    _check_batch_item_limit(len(queries), max_batch_items)
+
+    max_global_bytes = _get_memory_limit("IDA_MCP_MAX_GLOBAL_BYTES", _DEFAULT_MAX_GLOBAL_BYTES)
+    max_string_bytes = _get_memory_limit("IDA_MCP_MAX_STRING_BYTES", _DEFAULT_MAX_STRING_BYTES)
+    max_read_bytes = _get_memory_limit("IDA_MCP_MAX_READ_BYTES", _DEFAULT_MAX_READ_BYTES)
+    max_batch_bytes = _get_memory_limit("IDA_MCP_MAX_BATCH_READ_BYTES", max_read_bytes)
+    total_bytes_read = 0
     results = []
 
     for query in queries:
@@ -283,7 +385,14 @@ def get_global_value(
                 results.append({"query": query, "value": None, "error": "Not found"})
                 continue
 
-            value = get_global_variable_value_internal(ea)
+            value, bytes_read = _get_global_variable_value_with_size(
+                ea,
+                max_global_bytes=max_global_bytes,
+                max_string_bytes=max_string_bytes,
+                remaining_budget=max_batch_bytes - total_bytes_read,
+                max_batch_bytes=max_batch_bytes,
+            )
+            total_bytes_read += bytes_read
             results.append({"query": query, "value": value})
         except Exception as e:
             results.append({"query": query, "value": None, "error": str(e)})

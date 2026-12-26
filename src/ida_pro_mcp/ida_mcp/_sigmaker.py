@@ -59,6 +59,7 @@ SOFTWARE.
 from __future__ import annotations
 
 import array
+import bisect
 import contextlib
 import contextvars
 import dataclasses
@@ -68,6 +69,7 @@ import logging
 import pathlib
 import re
 import string
+import time
 import typing
 
 import idaapi
@@ -293,6 +295,19 @@ class InMemoryBuffer:
         return ida_addr - self.imagebase
 
 
+_MAX_SHARED_BUFFER_BYTES: int = 512 * 1024 * 1024  # 512 MiB
+
+
+def _total_segments_size() -> int:
+    """Return total byte size across all segments in the database."""
+    total = 0
+    seg = idaapi.get_first_seg()
+    while seg:
+        total += max(0, seg.end_ea - seg.start_ea)
+        seg = idaapi.get_next_seg(seg.start_ea)
+    return total
+
+
 @dataclasses.dataclass
 class SigMakerConfig:
     output_format: SignatureType
@@ -303,6 +318,8 @@ class SigMakerConfig:
     print_top_x: int = 5
     max_single_signature_length: int = 100
     max_xref_signature_length: int = 250
+    max_xrefs: int = 200
+    timeout_sec: float = 15.0
 
 
 @dataclasses.dataclass(slots=True, frozen=True, repr=False)
@@ -620,6 +637,8 @@ class GeneratedSignature:
 @dataclasses.dataclass(slots=True)
 class XrefGeneratedSignature:
     signatures: list[GeneratedSignature]
+    scanned_xrefs: int = 0
+    truncated: bool = False
 
 
 class SigText:
@@ -839,7 +858,13 @@ class UniqueSignatureGenerator:
     def __init__(self, processor: InstructionProcessor):
         self.processor = processor
 
-    def generate(self, ea: int, cfg: SigMakerConfig) -> Signature:
+    def generate(
+        self,
+        ea: int,
+        cfg: SigMakerConfig,
+        buf: typing.Optional["InMemoryBuffer"] = None,
+        index: typing.Optional["_ByteIndex"] = None,
+    ) -> Signature:
         if not is_address_marked_as_code(ea):
             raise Unexpected("Cannot create code signature for data")
 
@@ -848,16 +873,18 @@ class UniqueSignatureGenerator:
         bytes_since_last_check = 0
 
         # Seed-and-refine (issue #398): on the compiled SIMD path, scan the
-        # image once to seed a candidate offset set, then refine that set in
-        # memory as the pattern grows instead of rebuilding the whole image
-        # buffer on every uniqueness check. Without the SIMD module we fall back
-        # to idaapi.bin_search, which never materializes a buffer (is_unique
-        # bails at the second match). The seed is built at most once per
-        # generate().
+        # image once (or reuse caller-supplied buf/index) to seed a candidate
+        # offset set, then refine that set in memory as the pattern grows
+        # instead of rebuilding the whole image buffer on every uniqueness
+        # check. Without the SIMD module we fall back to idaapi.bin_search,
+        # which never materializes a buffer (is_unique bails at the 2nd match).
         offsets: typing.Optional[list[int]] = None  # SIMD list candidates
-        buf: typing.Optional["InMemoryBuffer"] = None
+        seed_buf: typing.Optional["InMemoryBuffer"] = buf
 
         for cur_ea, ins, ins_len in InstructionWalker(ea):
+            if _user_canceled():
+                raise UserCanceledError("Signature generation canceled by user")
+
             if bytes_since_last_check > cfg.max_single_signature_length:
                 if not cfg.ask_longer_signature:
                     raise Unexpected("Signature not unique within length constraints")
@@ -877,12 +904,20 @@ class UniqueSignatureGenerator:
             bytes_since_last_check += ins_len
 
             if SIMD_SPEEDUP_AVAILABLE:
-                # Compiled SIMD: seed once via a single image load, then refine
-                # the surviving offsets in memory per appended byte.
+                # Compiled SIMD: seed once via shared index/buffer (or a single
+                # image load), then refine surviving offsets in memory.
                 if offsets is None:
-                    offsets, buf = SignatureSearcher.find_all_offsets(f"{sig:ida}")
+                    if index is not None and seed_buf is not None:
+                        seeded = _seed_via_index(sig, index, seed_buf)
+                        if seeded is not None:
+                            cands_arr, ocount = seeded
+                            offsets = list(cands_arr[:ocount])
+                    if offsets is None:
+                        offsets, seed_buf = SignatureSearcher.find_all_offsets(
+                            f"{sig:ida}", buf=seed_buf
+                        )
                 else:
-                    data_mv = buf.data()
+                    data_mv = seed_buf.data()
                     for j in range(prev_len, len(sig)):
                         sb = sig[j]
                         mask = 0x00 if sb.is_wildcard else 0xFF
@@ -956,7 +991,9 @@ def _refine_offsets_into(
     is a defensive fallback that mirrors _refine_offsets.
     """
     if SIMD_SPEEDUP_AVAILABLE:
-        return simd_scan.refine_offsets(data_mv, cands, count, j, value, mask)
+        refine_fn = getattr(globals().get("simd_scan"), "refine_offsets", None)
+        if refine_fn is not None:
+            return refine_fn(data_mv, cands, count, j, value, mask)
     n = len(data_mv)
     target = value & mask
     w = 0
@@ -984,7 +1021,7 @@ class _ByteIndex:
     def build(cls, data_mv: memoryview) -> typing.Optional["_ByteIndex"]:
         if not SIMD_SPEEDUP_AVAILABLE or len(data_mv) < 2:
             return None
-        build_byte_index = getattr(simd_scan, "build_byte_index", None)
+        build_byte_index = getattr(globals().get("simd_scan"), "build_byte_index", None)
         if build_byte_index is None:
             return None
         heads, positions = build_byte_index(data_mv)
@@ -1344,14 +1381,19 @@ class SignatureMaker:
         )
 
     def make_signature(
-        self, ea: int | Match, cfg: SigMakerConfig, end: int | None = None
+        self,
+        ea: int | Match,
+        cfg: SigMakerConfig,
+        end: int | None = None,
+        buf: typing.Optional["InMemoryBuffer"] = None,
+        index: typing.Optional["_ByteIndex"] = None,
     ) -> GeneratedSignature:
         start_ea = int(ea)
         if start_ea == idaapi.BADADDR:
             raise Unexpected("Invalid start address")
 
         if end is None:
-            sig = self._unique_generator.generate(start_ea, cfg)
+            sig = self._unique_generator.generate(start_ea, cfg, buf=buf, index=index)
             return GeneratedSignature(sig, Match(start_ea))
 
         if end <= start_ea:
@@ -1396,33 +1438,88 @@ class XrefFinder:
     def count_code_xrefs_to(cls, ea: int) -> int:
         return sum(1 for _ in cls.iter_code_xrefs_to(ea))
 
-    def find_xrefs(self, ea: int, cfg: SigMakerConfig) -> XrefGeneratedSignature:
+    def find_xrefs(
+        self,
+        ea: int,
+        cfg: SigMakerConfig,
+        buf: typing.Optional["InMemoryBuffer"] = None,
+        index: typing.Optional["_ByteIndex"] = None,
+        deadline: float | None = None,
+    ) -> XrefGeneratedSignature:
         xref_signatures: list[GeneratedSignature] = []
 
-        total = self.count_code_xrefs_to(ea)
-        if total == 0:
-            return XrefGeneratedSignature([])
+        k = max(1, cfg.print_top_x)
+        initial_max_len = (
+            cfg.max_xref_signature_length
+            if cfg.max_xref_signature_length > 0
+            else cfg.max_single_signature_length
+        )
+        cfg_no_prompt = dataclasses.replace(
+            cfg,
+            ask_longer_signature=False,
+            max_single_signature_length=initial_max_len,
+        )
 
-        cfg_no_prompt = dataclasses.replace(cfg, ask_longer_signature=False)
+        if deadline is None and cfg.timeout_sec and cfg.timeout_sec > 0:
+            deadline = time.monotonic() + cfg.timeout_sec
 
-        shortest_len = cfg.max_xref_signature_length + 1
+        owned_buf: typing.Optional["InMemoryBuffer"] = None
+        if (
+            buf is None
+            and SIMD_SPEEDUP_AVAILABLE
+            and 0 < _total_segments_size() <= _MAX_SHARED_BUFFER_BYTES
+        ):
+            owned_buf = InMemoryBuffer.load(mode=InMemoryBuffer.LoadMode.SEGMENTS)
+            buf = owned_buf
+            index = _ByteIndex.build(buf.data())
 
-        for i, frm_ea in enumerate(self.iter_code_xrefs_to(ea), start=1):
-            try:
-                result = self.signature_maker.make_signature(frm_ea, cfg_no_prompt)
-                sig: typing.Optional[Signature] = result.signature
-            except Exception:
-                sig = None
+        top_lengths: list[int] = []
+        scanned = 0
+        truncated = False
 
-            if sig is None:
-                continue
+        try:
+            for frm_ea in self.iter_code_xrefs_to(ea):
+                if _user_canceled():
+                    truncated = True
+                    break
+                if cfg.max_xrefs > 0 and scanned >= cfg.max_xrefs:
+                    truncated = True
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    truncated = True
+                    break
 
-            if len(sig) < shortest_len:
-                shortest_len = len(sig)
-            xref_signatures.append(GeneratedSignature(sig, Match(frm_ea)))
+                scanned += 1
+                try:
+                    result = self.signature_maker.make_signature(
+                        frm_ea, cfg_no_prompt, buf=buf, index=index
+                    )
+                    sig: typing.Optional[Signature] = result.signature
+                except UserCanceledError:
+                    truncated = True
+                    break
+                except Exception:
+                    sig = None
+
+                if sig is None:
+                    continue
+
+                xref_signatures.append(GeneratedSignature(sig, Match(frm_ea)))
+                bisect.insort(top_lengths, len(sig))
+                if len(top_lengths) >= k:
+                    kth_len = top_lengths[k - 1]
+                    if kth_len < cfg_no_prompt.max_single_signature_length:
+                        cfg_no_prompt = dataclasses.replace(
+                            cfg_no_prompt, max_single_signature_length=kth_len
+                        )
+        finally:
+            if owned_buf is not None:
+                owned_buf.clear()
 
         xref_signatures.sort()
-        return XrefGeneratedSignature(xref_signatures)
+        return XrefGeneratedSignature(
+            xref_signatures, scanned_xrefs=scanned, truncated=truncated
+        )
 
 
 @dataclasses.dataclass(slots=True)

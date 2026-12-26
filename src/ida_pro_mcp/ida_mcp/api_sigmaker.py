@@ -107,6 +107,8 @@ class XrefSigResult(TypedDict):
     addr: str | None
     signatures: list[XrefSigEntry] | None
     total_xrefs: NotRequired[int]
+    scanned_xrefs: NotRequired[int]
+    truncated: NotRequired[bool]
     error: NotRequired[str]
 
 
@@ -307,6 +309,14 @@ def find_xref_signatures(
         int,
         "Maximum signature length in bytes (default: 250)",
     ] = 250,
+    max_xrefs: Annotated[
+        int,
+        "Maximum number of code xrefs to scan per address (default: 200)",
+    ] = 200,
+    timeout_sec: Annotated[
+        float,
+        "Maximum time in seconds to spend scanning xrefs per address (default: 15.0)",
+    ] = 15.0,
 ) -> list[XrefSigResult]:
     """Find signatures for code locations that reference an address. For each
     input address, finds all code cross-references TO it, generates a unique
@@ -317,37 +327,61 @@ def find_xref_signatures(
     fmt = _resolve_format(format)
     cfg = _make_config(fmt, max_length=max_length)
     import dataclasses
-    cfg = dataclasses.replace(cfg, print_top_x=top)
+    cfg = dataclasses.replace(
+        cfg,
+        print_top_x=top,
+        max_xrefs=max_xrefs,
+        timeout_sec=timeout_sec,
+    )
     finder = sm.XrefFinder()
     addrs_list = normalize_list_input(addrs)
 
+    shared_buf = None
+    shared_index = None
+    if (
+        sm.SIMD_SPEEDUP_AVAILABLE
+        and 0 < sm._total_segments_size() <= sm._MAX_SHARED_BUFFER_BYTES
+    ):
+        shared_buf = sm.InMemoryBuffer.load(mode=sm.InMemoryBuffer.LoadMode.SEGMENTS)
+        shared_index = sm._ByteIndex.build(shared_buf.data())
+
     results: list[XrefSigResult] = []
-    for addr_str in addrs_list:
-        ea = None
-        try:
-            ea = _resolve_addr(addr_str)
-            xref_result = finder.find_xrefs(ea, cfg)
+    try:
+        for addr_str in addrs_list:
+            ea = None
+            try:
+                ea = _resolve_addr(addr_str)
+                xref_result = finder.find_xrefs(
+                    ea, cfg, buf=shared_buf, index=shared_index
+                )
 
-            sigs = []
-            for gs in xref_result.signatures[:top]:
-                sig_str = _format_sig(gs.signature, fmt)
-                sigs.append({
-                    "xref_addr": hex(int(gs.address)) if gs.address else None,
-                    "signature": sig_str,
-                    "length": len(gs.signature),
+                sigs = []
+                for gs in xref_result.signatures[:top]:
+                    sig_str = _format_sig(gs.signature, fmt)
+                    sigs.append({
+                        "xref_addr": hex(int(gs.address)) if gs.address else None,
+                        "signature": sig_str,
+                        "length": len(gs.signature),
+                    })
+
+                entry: XrefSigResult = {
+                    "query": addr_str,
+                    "addr": hex(ea),
+                    "signatures": sigs,
+                    "total_xrefs": len(xref_result.signatures),
+                }
+                if xref_result.truncated:
+                    entry["truncated"] = True
+                    entry["scanned_xrefs"] = xref_result.scanned_xrefs
+                results.append(entry)
+            except Exception as e:
+                results.append({
+                    "query": addr_str,
+                    "addr": hex(ea) if ea is not None else None,
+                    "signatures": None,
+                    "error": str(e),
                 })
-
-            results.append({
-                "query": addr_str,
-                "addr": hex(ea),
-                "signatures": sigs,
-                "total_xrefs": len(xref_result.signatures),
-            })
-        except Exception as e:
-            results.append({
-                "query": addr_str,
-                "addr": hex(ea) if ea is not None else None,
-                "signatures": None,
-                "error": str(e),
-            })
+    finally:
+        if shared_buf is not None:
+            shared_buf.clear()
     return results

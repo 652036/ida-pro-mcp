@@ -663,8 +663,52 @@ def read_bytes_bss_safe(ea: int, size: int) -> bytes:
         if isinstance(raw, (bytes, bytearray)) and len(raw) == size:
             return bytes(raw)
 
-        # Fallback for partially loaded / BSS-spanning ranges: bulk read with
-        # GMB_READALL when available, then zero out only unloaded offsets.
+        # Span-based scan for partially loaded / BSS-spanning ranges:
+        # skip unloaded runs in a single next_inited() call and bulk-read
+        # loaded runs via binary span subdivision over get_bytes().
+        next_inited_fn = getattr(ida_bytes, "next_inited", None)
+        if callable(next_inited_fn):
+            out = bytearray(size)
+            cur = ea
+            end = ea + size
+            badaddr = getattr(idaapi, "BADADDR", -1)
+            while cur < end:
+                if not ida_bytes.is_loaded(cur):
+                    nxt = next_inited_fn(cur, end)
+                    if nxt is None or nxt == badaddr or nxt <= cur or nxt >= end:
+                        break
+                    cur = nxt
+                    continue
+
+                span = end - cur
+                chunk = get_bytes_fn(cur, span)
+                if isinstance(chunk, (bytes, bytearray)) and len(chunk) == span:
+                    out[cur - ea : cur - ea + span] = chunk
+                    break
+
+                # Binary search for the longest fully-loaded prefix [cur, cur + lo).
+                lo = 0
+                lo_bytes: bytes | bytearray | None = None
+                hi = span
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    part = get_bytes_fn(cur, mid)
+                    if isinstance(part, (bytes, bytearray)) and len(part) == mid:
+                        lo = mid
+                        lo_bytes = part
+                    else:
+                        hi = mid
+
+                if lo_bytes is not None and lo > 0:
+                    out[cur - ea : cur - ea + lo] = lo_bytes
+                    cur += lo
+                else:
+                    out[cur - ea] = ida_bytes.get_byte(cur)
+                    cur += 1
+            return bytes(out)
+
+        # Defensive fallback when next_inited is unavailable (e.g. minimal stubs):
+        # bulk read with GMB_READALL when available, then zero unloaded offsets.
         gmb_readall = getattr(ida_bytes, "GMB_READALL", None)
         if gmb_readall is not None:
             try:
@@ -1051,9 +1095,11 @@ def _validate_regex_ast(
     in_quantifier: bool = False,
     in_multi_quantifier: bool = False,
     allow_chained_unbounded: bool = True,
+    state: dict[str, Any] | None = None,
 ) -> None:
-    unbounded_broad_seen = 0
-    prev_was_unbounded_broad = False
+    if state is None:
+        state = {"unbounded_seen": 0, "prev_was_unbounded": False}
+
     for op, av in nodes:
         if op in _REGEX_BACKREF_OPS:
             raise ValueError("Unsafe regex: backreferences are not allowed")
@@ -1063,19 +1109,19 @@ def _validate_regex_ast(
                 raise ValueError("Unsafe regex: nested quantifiers are not allowed")
             is_multi = max_r == _REGEX_MAXREPEAT or max_r > 1
             is_unbounded = max_r == _REGEX_MAXREPEAT or max_r > 10
-            if is_unbounded and _contains_broad_atom(subpattern):
-                if allow_chained_unbounded and prev_was_unbounded_broad:
+            if is_unbounded:
+                if allow_chained_unbounded and state["prev_was_unbounded"]:
                     raise ValueError(
-                        "Unsafe regex: adjacent overlapping unbounded quantifiers are not allowed"
+                        "Unsafe regex: adjacent unbounded quantifiers are not allowed"
                     )
-                unbounded_broad_seen += 1
-                if allow_chained_unbounded and unbounded_broad_seen > 2:
+                state["unbounded_seen"] += 1
+                if allow_chained_unbounded and state["unbounded_seen"] > 2:
                     raise ValueError(
-                        "Unsafe regex: too many chained overlapping unbounded quantifiers"
+                        "Unsafe regex: too many chained unbounded quantifiers"
                     )
-                prev_was_unbounded_broad = True
+                state["prev_was_unbounded"] = True
             else:
-                prev_was_unbounded_broad = False
+                state["prev_was_unbounded"] = False
             _validate_regex_ast(
                 subpattern,
                 in_quantifier=True,
@@ -1088,21 +1134,33 @@ def _validate_regex_ast(
                 in_quantifier=in_quantifier,
                 in_multi_quantifier=in_multi_quantifier,
                 allow_chained_unbounded=allow_chained_unbounded,
+                state=state,
             )
-            prev_was_unbounded_broad = False
         elif op == _REGEX_BRANCH_OP:
             if in_multi_quantifier:
                 raise ValueError(
                     "Unsafe regex: alternation inside repeated quantifier is not allowed"
                 )
+            max_unbounded = state["unbounded_seen"]
+            any_prev_unbounded = False
             for branch in av[1]:
+                branch_state = {
+                    "unbounded_seen": state["unbounded_seen"],
+                    "prev_was_unbounded": state["prev_was_unbounded"],
+                }
                 _validate_regex_ast(
                     branch,
                     in_quantifier=in_quantifier,
                     in_multi_quantifier=in_multi_quantifier,
                     allow_chained_unbounded=allow_chained_unbounded,
+                    state=branch_state,
                 )
-            prev_was_unbounded_broad = False
+                if branch_state["unbounded_seen"] > max_unbounded:
+                    max_unbounded = branch_state["unbounded_seen"]
+                if branch_state["prev_was_unbounded"]:
+                    any_prev_unbounded = True
+            state["unbounded_seen"] = max_unbounded
+            state["prev_was_unbounded"] = any_prev_unbounded
         elif op in _REGEX_ASSERT_OPS:
             _validate_regex_ast(
                 av[1],
@@ -1110,9 +1168,9 @@ def _validate_regex_ast(
                 in_multi_quantifier=in_multi_quantifier,
                 allow_chained_unbounded=False,
             )
-            prev_was_unbounded_broad = False
+            state["prev_was_unbounded"] = False
         else:
-            prev_was_unbounded_broad = False
+            state["prev_was_unbounded"] = False
 
 
 def compile_safe_regex(

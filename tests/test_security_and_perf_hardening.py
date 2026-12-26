@@ -593,6 +593,11 @@ class SafeRegexAndDeadlineTests(unittest.TestCase):
                 "(a|a){10}(a|a){10}X",
                 ".*.*.*X",
                 "a.*.*b",
+                "(.*)(.*)(.*)(.*)(.*)Z",
+                "(?s:.*)(?s:.*)(?s:.*)Z",
+                "(?:.*|x)(?:.*|x)(?:.*|x)Z",
+                "(?:.*|x)a(?:.*|x)b(?:.*|x)Z",
+                "a*a*a*a*a*a*a*b",
                 "a" * 600,
             ):
                 with self.subTest(pattern=bad):
@@ -602,6 +607,8 @@ class SafeRegexAndDeadlineTests(unittest.TestCase):
             # Valid regexes still work
             rx = utils.compile_safe_regex(r"^(?:sub|func)_[0-9a-f]+$", re.IGNORECASE)
             self.assertIsNotNone(rx.search("sub_401000"))
+            rx2 = utils.compile_safe_regex(r"foo.*bar.*baz")
+            self.assertIsNotNone(rx2.search("foo123bar456baz"))
 
             # compile_pattern_matcher rejects unsafe regex & overlong glob
             with self.assertRaises(ValueError):
@@ -985,6 +992,245 @@ class AnalyzeBatchSinglePassTests(unittest.TestCase):
                 }
             )
             self.assertEqual(func_items_calls, 0)
+
+
+# ============================================================================
+# Xref Signature Scanner: Shared Buffer, Top-K Pruning, and Scan Budgets
+# ============================================================================
+
+
+class XrefSigScannerHardeningTests(unittest.TestCase):
+    def _configure_sigmaker_stubs(self, stubs):
+        idaapi = stubs["idaapi"]
+        idaapi.BADADDR = 0xFFFFFFFFFFFFFFFF
+        idaapi.XREF_ALL = 0
+        idaapi.PLFM_386 = 0
+        idaapi.PLFM_ARM = 1
+        idaapi.PLFM_MIPS = 2
+        idaapi.PLFM_PPC = 3
+        idaapi.o_void = 0
+        idaapi.o_reg = 1
+        idaapi.o_mem = 2
+        idaapi.o_phrase = 3
+        idaapi.o_displ = 4
+        idaapi.o_imm = 5
+        idaapi.o_far = 6
+        idaapi.o_near = 7
+        idaapi.o_idpspec0 = 8
+        idaapi.o_idpspec1 = 9
+        idaapi.o_idpspec2 = 10
+        idaapi.o_idpspec3 = 11
+        idaapi.o_idpspec4 = 12
+        idaapi.o_idpspec5 = 13
+        idaapi.ph_get_id = lambda: idaapi.PLFM_386
+        idaapi.user_cancelled = lambda: False
+        idaapi.is_code = lambda flags: True
+        idaapi.get_flags = lambda ea: 1
+        idaapi.get_func = lambda ea: None
+        idaapi.get_input_file_path = lambda: "/tmp/fake.bin"
+        idaapi.get_imagebase = lambda: 0x1000
+        idaapi.inf_get_min_ea = lambda: 0x1000
+        idaapi.inf_get_max_ea = lambda: 0x1100
+
+        seg = types.SimpleNamespace(start_ea=0x1000, end_ea=0x1040)
+        idaapi.get_first_seg = lambda: seg
+        idaapi.get_next_seg = lambda ea: None
+        idaapi.get_bytes = lambda ea, sz: bytes((i % 251) for i in range(sz))
+        idaapi.insn_t = lambda: types.SimpleNamespace(size=1)
+
+    def test_shared_buffer_loaded_once_and_cleared_in_find_xref_signatures(self):
+        with _mocked_ida_env() as stubs:
+            self._configure_sigmaker_stubs(stubs)
+            sm = importlib.import_module("ida_pro_mcp.ida_mcp._sigmaker")
+            api_sig = importlib.import_module("ida_pro_mcp.ida_mcp.api_sigmaker")
+
+            load_calls = 0
+            clear_calls = 0
+            seen_bufs = []
+
+            orig_simd = sm.SIMD_SPEEDUP_AVAILABLE
+            orig_load = sm.InMemoryBuffer.load
+            orig_clear = sm.InMemoryBuffer.clear
+            orig_iter = sm.XrefFinder.iter_code_xrefs_to
+            orig_count = sm.XrefFinder.count_code_xrefs_to
+            orig_make = sm.SignatureMaker.make_signature
+
+            def fake_load(cls, file_path=None, mode=sm.InMemoryBuffer.LoadMode.SEGMENTS):
+                nonlocal load_calls
+                load_calls += 1
+                inst = cls(file_path=pathlib.Path("/tmp/fake.bin"), mode=mode)
+                inst._buffer = bytearray(b"\x90" * 64)
+                return inst
+
+            def fake_clear(self):
+                nonlocal clear_calls
+                clear_calls += 1
+                orig_clear(self)
+
+            def fake_make(self, ea, cfg, end=None, buf=None, index=None):
+                seen_bufs.append(buf)
+                sig = sm.Signature([sm.SignatureByte(0x90, False) for _ in range(4)])
+                return sm.GeneratedSignature(sig, sm.Match(int(ea)))
+
+            def fail_count(cls, ea):
+                raise AssertionError("count_code_xrefs_to pre-scan must not be called")
+
+            sm.SIMD_SPEEDUP_AVAILABLE = True
+            sm.InMemoryBuffer.load = classmethod(fake_load)
+            sm.InMemoryBuffer.clear = fake_clear
+            sm.XrefFinder.iter_code_xrefs_to = classmethod(lambda cls, ea: iter([0x1000, 0x1008, 0x1010]))
+            sm.XrefFinder.count_code_xrefs_to = classmethod(fail_count)
+            sm.SignatureMaker.make_signature = fake_make
+            try:
+                res = api_sig.find_xref_signatures.__wrapped__(["0x2000", "0x2010"], top=2)
+            finally:
+                sm.SIMD_SPEEDUP_AVAILABLE = orig_simd
+                sm.InMemoryBuffer.load = orig_load
+                sm.InMemoryBuffer.clear = orig_clear
+                sm.XrefFinder.iter_code_xrefs_to = orig_iter
+                sm.XrefFinder.count_code_xrefs_to = orig_count
+                sm.SignatureMaker.make_signature = orig_make
+
+            self.assertEqual(load_calls, 1)
+            self.assertEqual(clear_calls, 1)
+            self.assertEqual(len(seen_bufs), 6)
+            self.assertTrue(all(b is seen_bufs[0] and b is not None for b in seen_bufs))
+            self.assertEqual(len(res), 2)
+            self.assertEqual(res[0]["total_xrefs"], 3)
+            self.assertNotIn("truncated", res[0])
+
+    def test_top_k_length_pruning_and_max_xrefs_and_timeout_budgets(self):
+        with _mocked_ida_env() as stubs:
+            self._configure_sigmaker_stubs(stubs)
+            sm = importlib.import_module("ida_pro_mcp.ida_mcp._sigmaker")
+            api_sig = importlib.import_module("ida_pro_mcp.ida_mcp.api_sigmaker")
+
+            observed_max_lens: list[int] = []
+            xref_lengths = {
+                0x1000: 12,
+                0x1004: 6,
+                0x1008: 8,
+                0x100C: 20,
+                0x1010: 5,
+            }
+
+            orig_iter = sm.XrefFinder.iter_code_xrefs_to
+            orig_make = sm.SignatureMaker.make_signature
+
+            def fake_make(self, ea, cfg, end=None, buf=None, index=None):
+                observed_max_lens.append(cfg.max_single_signature_length)
+                length = xref_lengths[int(ea)]
+                if length > cfg.max_single_signature_length:
+                    raise sm.Unexpected("exceeded pruned max length")
+                sig = sm.Signature([sm.SignatureByte(0x90, False) for _ in range(length)])
+                return sm.GeneratedSignature(sig, sm.Match(int(ea)))
+
+            sm.XrefFinder.iter_code_xrefs_to = classmethod(
+                lambda cls, ea: iter(list(xref_lengths.keys()))
+            )
+            sm.SignatureMaker.make_signature = fake_make
+            try:
+                cfg = sm.SigMakerConfig(
+                    output_format=sm.SignatureType.IDA,
+                    wildcard_operands=True,
+                    continue_outside_of_function=True,
+                    wildcard_optimized=False,
+                    ask_longer_signature=False,
+                    print_top_x=2,
+                    max_single_signature_length=100,
+                    max_xref_signature_length=100,
+                    max_xrefs=200,
+                    timeout_sec=15.0,
+                )
+                finder = sm.XrefFinder()
+                out = finder.find_xrefs(0x2000, cfg)
+                # After 1st (len=12): < k=2 -> still 100
+                # After 2nd (len=6): top-2 is [6, 12] -> pruned to 12
+                # After 3rd (len=8): top-2 is [6, 8] -> pruned to 8
+                # 4th (len=20) sees max_len=8 and aborts early!
+                # 5th (len=5) sees max_len=8 and succeeds!
+                self.assertEqual(observed_max_lens, [100, 100, 12, 8, 8])
+                self.assertEqual([len(g.signature) for g in out.signatures], [5, 6, 8, 12])
+                self.assertFalse(out.truncated)
+                self.assertEqual(out.scanned_xrefs, 5)
+
+                # max_xrefs cap truncates cleanly and sets metadata in find_xref_signatures
+                res_capped = api_sig.find_xref_signatures.__wrapped__(
+                    "0x2000", top=2, max_xrefs=2, timeout_sec=15.0
+                )
+                self.assertTrue(res_capped[0]["truncated"])
+                self.assertEqual(res_capped[0]["scanned_xrefs"], 2)
+
+                # Expired deadline truncates immediately before scanning any xref
+                out_timed_out = finder.find_xrefs(
+                    0x2000, cfg, deadline=time.monotonic() - 1.0
+                )
+                self.assertTrue(out_timed_out.truncated)
+                self.assertEqual(out_timed_out.scanned_xrefs, 0)
+            finally:
+                sm.XrefFinder.iter_code_xrefs_to = orig_iter
+                sm.SignatureMaker.make_signature = orig_make
+
+
+# ============================================================================
+# O(1) Hex-Rays Cache Clear for Default force_recompile
+# ============================================================================
+
+
+class ForceRecompileO1Tests(unittest.TestCase):
+    def test_force_recompile_default_and_empty_clears_cache_in_o1(self):
+        with _mocked_ida_env() as stubs:
+            clear_calls = 0
+            dirty_calls = []
+
+            def fake_clear():
+                nonlocal clear_calls
+                clear_calls += 1
+
+            def fail_functions():
+                raise AssertionError("idautils.Functions() must not be iterated for invalidate_all")
+
+            stubs["ida_funcs"].get_func_qty = lambda: 42
+            stubs["ida_funcs"].get_func = lambda ea: types.SimpleNamespace(start_ea=ea)
+            stubs["ida_funcs"].get_func_name = lambda ea: f"sub_{ea:x}"
+            stubs["ida_hexrays"].clear_cached_cfuncs = fake_clear
+            stubs["ida_hexrays"].mark_cfunc_dirty = lambda ea: dirty_calls.append(ea)
+            stubs["idautils"].Functions = fail_functions
+
+            api_modify = importlib.import_module("ida_pro_mcp.ida_mcp.api_modify")
+
+            for arg in (None, []):
+                clear_calls = 0
+                res = api_modify.force_recompile.__wrapped__(arg)
+                self.assertEqual(clear_calls, 1)
+                self.assertEqual(
+                    res["summary"],
+                    {"total": 42, "ok": 42, "failed": 0, "all": True},
+                )
+                self.assertEqual(res["results"], [])
+
+            # Exception path returns ok=0, failed=total, all=True, and 1 error entry
+            def boom():
+                raise RuntimeError("hexrays unavailable")
+
+            stubs["ida_hexrays"].clear_cached_cfuncs = boom
+            err_res = api_modify.force_recompile.__wrapped__(None)
+            self.assertEqual(
+                err_res["summary"],
+                {"total": 42, "ok": 0, "failed": 42, "all": True},
+            )
+            self.assertEqual(len(err_res["results"]), 1)
+            self.assertFalse(err_res["results"][0]["ok"])
+            self.assertIn("hexrays unavailable", err_res["results"][0]["error"])
+
+            # Explicit items path still uses mark_cfunc_dirty per function
+            explicit_res = api_modify.force_recompile.__wrapped__([{"addr": "0x401000"}])
+            self.assertEqual(dirty_calls, [0x401000])
+            self.assertEqual(
+                explicit_res["summary"],
+                {"total": 1, "ok": 1, "failed": 0, "all": False},
+            )
+            self.assertEqual(len(explicit_res["results"]), 1)
 
 
 if __name__ == "__main__":
