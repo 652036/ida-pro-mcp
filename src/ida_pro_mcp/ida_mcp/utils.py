@@ -663,7 +663,58 @@ def read_bytes_bss_safe(ea: int, size: int) -> bytes:
         if isinstance(raw, (bytes, bytearray)) and len(raw) == size:
             return bytes(raw)
 
-        # Fallback for partially loaded / BSS-spanning ranges: bulk read with
+        # Fast span-based scanning for partially loaded / BSS-spanning ranges:
+        # skip unloaded runs in a single next_inited() call and bulk-read
+        # loaded runs via binary span subdivision on get_bytes().
+        next_inited_fn = getattr(ida_bytes, "next_inited", None)
+        if callable(next_inited_fn):
+            out = bytearray(size)
+            end_ea = ea + size
+            badaddr = getattr(idaapi, "BADADDR", -1)
+            cur = ea
+            while cur < end_ea:
+                if not ida_bytes.is_loaded(cur):
+                    next_ea = next_inited_fn(cur, end_ea)
+                    if next_ea == badaddr or next_ea <= cur or next_ea >= end_ea:
+                        break
+                    cur = next_ea
+                    continue
+
+                rem = end_ea - cur
+                if cur > ea:
+                    chunk = get_bytes_fn(cur, rem)
+                    if isinstance(chunk, (bytes, bytearray)) and len(chunk) == rem:
+                        out[cur - ea : end_ea - ea] = chunk
+                        break
+
+                # Binary search for the maximal contiguous loaded prefix in [cur, cur + rem).
+                lo = 1
+                hi = rem
+                best_chunk: bytes | bytearray | None = None
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    chunk = get_bytes_fn(cur, mid)
+                    if isinstance(chunk, (bytes, bytearray)) and len(chunk) == mid:
+                        lo = mid
+                        best_chunk = chunk
+                    else:
+                        hi = mid
+
+                if best_chunk is None:
+                    single = get_bytes_fn(cur, 1)
+                    if isinstance(single, (bytes, bytearray)) and len(single) == 1:
+                        out[cur - ea] = single[0]
+                    else:
+                        out[cur - ea] = ida_bytes.get_byte(cur)
+                    cur += 1
+                else:
+                    span_len = len(best_chunk)
+                    out[cur - ea : cur - ea + span_len] = best_chunk
+                    cur += span_len
+
+            return bytes(out)
+
+        # Fallback for environments/stubs without next_inited: bulk read with
         # GMB_READALL when available, then zero out only unloaded offsets.
         gmb_readall = getattr(ida_bytes, "GMB_READALL", None)
         if gmb_readall is not None:

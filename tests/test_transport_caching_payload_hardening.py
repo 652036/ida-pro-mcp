@@ -445,6 +445,236 @@ class BoundedReadsAndOutputCacheTests(unittest.TestCase):
             bss_data = utils.read_bytes_bss_safe(0x1000, 4)
             self.assertEqual(bss_data, b"\x11\x00\x33\x00")
 
+    def test_read_bytes_bss_safe_span_scanning_large_bss_and_boundary_crossing(self):
+        with _mocked_ida_env() as stubs:
+            one_mib = 1024 * 1024
+            badaddr = stubs["idaapi"].BADADDR
+            utils = importlib.import_module("ida_pro_mcp.ida_mcp.utils")
+
+            # 1. Pure 1 MiB unloaded .bss range: O(1) IDA API calls (< 10)
+            counts = {"is_loaded": 0, "next_inited": 0, "get_bytes": 0, "get_byte": 0}
+
+            def bss_is_loaded(ea):
+                counts["is_loaded"] += 1
+                return False
+
+            def bss_next_inited(ea, maxea):
+                counts["next_inited"] += 1
+                return badaddr
+
+            def bss_get_bytes(ea, sz, *args):
+                counts["get_bytes"] += 1
+                return b"\xff" * sz if args else None
+
+            def bss_get_byte(ea):
+                counts["get_byte"] += 1
+                return 0xFF
+
+            stubs["ida_bytes"].GMB_READALL = 1
+            stubs["ida_bytes"].is_loaded = bss_is_loaded
+            stubs["ida_bytes"].next_inited = bss_next_inited
+            stubs["ida_bytes"].get_bytes = bss_get_bytes
+            stubs["ida_bytes"].get_byte = bss_get_byte
+
+            raw_bss = utils.read_bytes_bss_safe(0x200000, one_mib)
+            self.assertEqual(raw_bss, b"\x00" * one_mib)
+            self.assertEqual(counts["get_byte"], 0)
+            self.assertLessEqual(counts["is_loaded"], 2)
+            self.assertEqual(counts["next_inited"], 1)
+            self.assertLess(sum(counts.values()), 10)
+
+            # 2. Mixed 1 MiB (.data 512 KiB + .bss 512 KiB) boundary crossing
+            base = 0x300000
+            half = one_mib // 2
+            loaded_half = bytes(i % 251 for i in range(half))
+            mix_counts = {"is_loaded": 0, "next_inited": 0, "get_bytes": 0, "get_byte": 0}
+
+            def mix_is_loaded(ea):
+                mix_counts["is_loaded"] += 1
+                return base <= ea < base + half
+
+            def mix_next_inited(ea, maxea):
+                mix_counts["next_inited"] += 1
+                if ea < base:
+                    return base if base < maxea else badaddr
+                if ea + 1 < base + half and ea + 1 < maxea:
+                    return ea + 1
+                return badaddr
+
+            def mix_get_bytes(ea, sz, *args):
+                mix_counts["get_bytes"] += 1
+                if not args and base <= ea and ea + sz <= base + half:
+                    return loaded_half[ea - base : ea - base + sz]
+                return None
+
+            def mix_get_byte(ea):
+                mix_counts["get_byte"] += 1
+                return loaded_half[ea - base]
+
+            stubs["ida_bytes"].is_loaded = mix_is_loaded
+            stubs["ida_bytes"].next_inited = mix_next_inited
+            stubs["ida_bytes"].get_bytes = mix_get_bytes
+            stubs["ida_bytes"].get_byte = mix_get_byte
+
+            raw_mix = utils.read_bytes_bss_safe(base, one_mib)
+            self.assertEqual(raw_mix, loaded_half + b"\x00" * half)
+            self.assertEqual(mix_counts["get_byte"], 0)
+            self.assertLessEqual(mix_counts["is_loaded"], 4)
+            self.assertLessEqual(mix_counts["get_bytes"], 32)
+
+            # 3. Multi-span alternating unloaded/loaded ranges including 1-byte spans
+            multi_base = 0x400000
+            total = 4096
+            loaded_spans = [(500, 1200), (1201, 1202), (2500, 3500)]
+            expected = bytearray(total)
+            for s, e in loaded_spans:
+                for off in range(s, e):
+                    expected[off] = (off * 7 + 3) & 0xFF
+            multi_counts = {"is_loaded": 0, "next_inited": 0, "get_bytes": 0, "get_byte": 0}
+
+            def _in_loaded(ea):
+                off = ea - multi_base
+                return any(s <= off < e for s, e in loaded_spans)
+
+            def multi_is_loaded(ea):
+                multi_counts["is_loaded"] += 1
+                return _in_loaded(ea)
+
+            def multi_next_inited(ea, maxea):
+                multi_counts["next_inited"] += 1
+                target = ea + 1
+                for s, e in loaded_spans:
+                    span_start = multi_base + s
+                    span_end = multi_base + e
+                    if target < span_end:
+                        cand = max(target, span_start)
+                        return cand if cand < maxea else badaddr
+                return badaddr
+
+            def multi_get_bytes(ea, sz, *args):
+                multi_counts["get_bytes"] += 1
+                if args:
+                    return None
+                off = ea - multi_base
+                for s, e in loaded_spans:
+                    if s <= off and off + sz <= e:
+                        return bytes(expected[off : off + sz])
+                return None
+
+            def multi_get_byte(ea):
+                multi_counts["get_byte"] += 1
+                return expected[ea - multi_base]
+
+            stubs["ida_bytes"].is_loaded = multi_is_loaded
+            stubs["ida_bytes"].next_inited = multi_next_inited
+            stubs["ida_bytes"].get_bytes = multi_get_bytes
+            stubs["ida_bytes"].get_byte = multi_get_byte
+
+            raw_multi = utils.read_bytes_bss_safe(multi_base, total)
+            self.assertEqual(raw_multi, bytes(expected))
+            self.assertEqual(multi_counts["get_byte"], 0)
+            self.assertLessEqual(multi_counts["is_loaded"], 10)
+
+    def test_get_global_value_enforces_global_byte_and_string_caps(self):
+        with _mocked_ida_env() as stubs:
+            four_mib = 4 * 1024 * 1024
+            max_requested = 0
+            symbols = {
+                "big_buf": (0x100000, four_mib),
+                "small_buf": (0x200000, 12),
+                "scalar_u64": (0x300000, 8),
+                "big_str": (0x400000, 0),
+                "short_str": (0x500000, 0),
+            }
+            addr_to_size = {ea: sz for ea, sz in symbols.values()}
+
+            class _FakeElem:
+                def is_decl_char(self):
+                    return True
+
+            class _FakeTinfo:
+                def __init__(self):
+                    self._size = 0
+                    self._is_char_array = False
+
+                def get_size(self):
+                    return self._size
+
+                def is_array(self):
+                    return self._is_char_array
+
+                def get_array_element(self):
+                    return _FakeElem()
+
+            def fake_get_tinfo(tif, ea):
+                if ea in (0x400000, 0x500000):
+                    tif._size = 0
+                    tif._is_char_array = True
+                    return True
+                return False
+
+            def fake_get_bytes(ea, sz, *args):
+                nonlocal max_requested
+                max_requested = max(max_requested, sz)
+                return bytes([0xAA]) * sz
+
+            stubs["ida_typeinf"].tinfo_t = _FakeTinfo
+            stubs["ida_nalt"].get_tinfo = fake_get_tinfo
+            stubs["idaapi"].get_name_ea = lambda _from, name: (
+                symbols[name][0] if name in symbols else stubs["idaapi"].BADADDR
+            )
+            stubs["ida_bytes"].has_any_name = lambda ea: ea in addr_to_size
+            stubs["ida_bytes"].get_item_size = lambda ea: addr_to_size[ea]
+            stubs["ida_bytes"].get_bytes = fake_get_bytes
+            stubs["ida_bytes"].is_loaded = lambda ea: True
+            stubs["ida_bytes"].get_qword = lambda ea: 0x1122334455667788
+            stubs["idaapi"].get_strlit_contents = lambda ea, length, strtype: (
+                b"A" * 500 if ea == 0x400000 else b"Yes, %s is correct!\n"
+            )
+
+            api_memory = importlib.import_module("ida_pro_mcp.ida_mcp.api_memory")
+
+            # Default 8192-byte cap on a 4 MiB global
+            res_4m = api_memory.get_global_value.__wrapped__("big_buf")
+            val_4m = res_4m[0]["value"]
+            self.assertLessEqual(max_requested, 8192)
+            self.assertLessEqual(len(val_4m), 45_000)
+            self.assertIn("8192", val_4m)
+            self.assertIn(str(four_mib), val_4m)
+            self.assertIn("get_bytes", val_4m)
+
+            # Custom IDA_MCP_MAX_GLOBAL_BYTES override
+            max_requested = 0
+            with patch.dict(os.environ, {"IDA_MCP_MAX_GLOBAL_BYTES": "16"}):
+                res_custom = api_memory.get_global_value.__wrapped__("big_buf")
+                val_custom = res_custom[0]["value"]
+                self.assertEqual(max_requested, 16)
+                self.assertTrue(val_custom.startswith(" ".join(["0xaa"] * 16)))
+                self.assertIn("16", val_custom)
+                self.assertIn(str(four_mib), val_custom)
+                self.assertIn("get_bytes", val_custom)
+
+                # Small global (<= cap) remains byte-for-byte identical without suffix
+                res_small = api_memory.get_global_value.__wrapped__("small_buf")
+                self.assertEqual(res_small[0]["value"], " ".join(["0xaa"] * 12))
+
+                # Scalar globals preserve exact hex integer formatting even under tiny cap
+                with patch.dict(os.environ, {"IDA_MCP_MAX_GLOBAL_BYTES": "4"}):
+                    res_scalar = api_memory.get_global_value.__wrapped__("scalar_u64")
+                    self.assertEqual(res_scalar[0]["value"], "0x1122334455667788")
+
+            # Unsized char[] respects IDA_MCP_MAX_STRING_BYTES before decoding/quoting
+            with patch.dict(os.environ, {"IDA_MCP_MAX_STRING_BYTES": "32"}):
+                res_big_str = api_memory.get_global_value.__wrapped__("big_str")
+                val_big_str = res_big_str[0]["value"]
+                self.assertEqual(
+                    val_big_str,
+                    f'"{"A" * 32}"... [truncated to 32 bytes]',
+                )
+
+                res_short_str = api_memory.get_global_value.__wrapped__("short_str")
+                self.assertEqual(res_short_str[0]["value"], '"Yes, %s is correct!"')
+
     def test_memory_debug_export_paginate_and_python_caps(self):
         with _mocked_ida_env() as stubs:
             stubs["ida_bytes"].get_bytes = lambda ea, sz, *args: b"\x00" * sz

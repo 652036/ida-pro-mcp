@@ -68,6 +68,7 @@ class IntWriteResult(TypedDict):
 
 _DEFAULT_MAX_READ_BYTES = 1024 * 1024  # 1 MiB
 _DEFAULT_MAX_STRING_BYTES = 65536  # 64 KiB
+_DEFAULT_MAX_GLOBAL_BYTES = 8192  # 8 KiB (~41k hex chars, under 50k RPC limit)
 
 
 def _get_memory_limit(env_name: str, default: int) -> int:
@@ -243,12 +244,31 @@ def get_global_variable_value_internal(ea: int) -> str:
         raw = idaapi.get_strlit_contents(ea, -1, 0)
         if not raw:
             return '""'
+        max_string_bytes = _get_memory_limit(
+            "IDA_MCP_MAX_STRING_BYTES", _DEFAULT_MAX_STRING_BYTES
+        )
+        truncated = len(raw) > max_string_bytes
+        if truncated:
+            raw = raw[:max_string_bytes]
         return_string = raw.decode("utf-8", errors="replace").strip()
+        if truncated:
+            return f'"{return_string}"... [truncated to {max_string_bytes} bytes]'
         return f'"{return_string}"'
 
     if size in (1, 2, 4, 8):
         return hex(read_int_bss_safe(ea, size))
-    return " ".join(hex(b) for b in read_bytes_bss_safe(ea, size))
+
+    max_global_bytes = _get_memory_limit(
+        "IDA_MCP_MAX_GLOBAL_BYTES", _DEFAULT_MAX_GLOBAL_BYTES
+    )
+    read_size = min(size, max_global_bytes)
+    hex_preview = " ".join(hex(b) for b in read_bytes_bss_safe(ea, read_size))
+    if size > max_global_bytes:
+        return (
+            f"{hex_preview} ... [truncated: showing {read_size} of {size} bytes; "
+            f"use get_bytes for specific slices]"
+        )
+    return hex_preview
 
 
 @tool
