@@ -7,6 +7,8 @@ This module integrates sigmaker.py functionality to provide:
 - Multiple output formats: IDA, x64dbg, mask, bitmask
 """
 
+import dataclasses
+import time
 from typing import Annotated, NotRequired, TypedDict
 
 import idaapi
@@ -107,6 +109,8 @@ class XrefSigResult(TypedDict):
     addr: str | None
     signatures: list[XrefSigEntry] | None
     total_xrefs: NotRequired[int]
+    scanned_xrefs: NotRequired[int]
+    truncated: NotRequired[bool]
     error: NotRequired[str]
 
 
@@ -307,6 +311,14 @@ def find_xref_signatures(
         int,
         "Maximum signature length in bytes (default: 250)",
     ] = 250,
+    max_xrefs: Annotated[
+        int,
+        "Maximum number of code xrefs to scan per address (default: 200)",
+    ] = 200,
+    timeout_sec: Annotated[
+        float,
+        "Wall-clock time budget in seconds for the xref scan (default: 15.0)",
+    ] = 15.0,
 ) -> list[XrefSigResult]:
     """Find signatures for code locations that reference an address. For each
     input address, finds all code cross-references TO it, generates a unique
@@ -316,38 +328,70 @@ def find_xref_signatures(
     sm = _sm
     fmt = _resolve_format(format)
     cfg = _make_config(fmt, max_length=max_length)
-    import dataclasses
-    cfg = dataclasses.replace(cfg, print_top_x=top)
+    cfg = dataclasses.replace(
+        cfg,
+        print_top_x=top,
+        max_xrefs=max_xrefs,
+        timeout_sec=timeout_sec,
+    )
     finder = sm.XrefFinder()
     addrs_list = normalize_list_input(addrs)
+    deadline = (
+        time.monotonic() + timeout_sec
+        if timeout_sec is not None and timeout_sec > 0
+        else None
+    )
 
+    buf = None
+    index = None
+    scanner_loaded = False
     results: list[XrefSigResult] = []
-    for addr_str in addrs_list:
-        ea = None
-        try:
-            ea = _resolve_addr(addr_str)
-            xref_result = finder.find_xrefs(ea, cfg)
+    try:
+        for addr_str in addrs_list:
+            ea = None
+            try:
+                ea = _resolve_addr(addr_str)
+                if not scanner_loaded:
+                    scanner_loaded = True
+                    buf, index = sm.load_shared_image_scanner(cfg.max_in_memory_bytes)
+                xref_result = finder.find_xrefs(
+                    ea,
+                    cfg,
+                    buf=buf,
+                    index=index,
+                    max_xrefs=max_xrefs,
+                    deadline=deadline,
+                )
 
-            sigs = []
-            for gs in xref_result.signatures[:top]:
-                sig_str = _format_sig(gs.signature, fmt)
-                sigs.append({
-                    "xref_addr": hex(int(gs.address)) if gs.address else None,
-                    "signature": sig_str,
-                    "length": len(gs.signature),
+                sigs = []
+                for gs in xref_result.signatures[:top]:
+                    sig_str = _format_sig(gs.signature, fmt)
+                    sigs.append({
+                        "xref_addr": hex(int(gs.address)) if gs.address else None,
+                        "signature": sig_str,
+                        "length": len(gs.signature),
+                    })
+
+                entry: XrefSigResult = {
+                    "query": addr_str,
+                    "addr": hex(ea),
+                    "signatures": sigs,
+                    "total_xrefs": len(xref_result.signatures),
+                }
+                if xref_result.truncated:
+                    entry["truncated"] = True
+                    entry["scanned_xrefs"] = xref_result.scanned_xrefs
+                results.append(entry)
+            except Exception as e:
+                results.append({
+                    "query": addr_str,
+                    "addr": hex(ea) if ea is not None else None,
+                    "signatures": None,
+                    "error": str(e),
                 })
-
-            results.append({
-                "query": addr_str,
-                "addr": hex(ea),
-                "signatures": sigs,
-                "total_xrefs": len(xref_result.signatures),
-            })
-        except Exception as e:
-            results.append({
-                "query": addr_str,
-                "addr": hex(ea) if ea is not None else None,
-                "signatures": None,
-                "error": str(e),
-            })
+    finally:
+        index = None
+        if buf is not None:
+            buf.clear()
+        buf = None
     return results

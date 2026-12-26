@@ -260,6 +260,20 @@ def test_find_xref_signatures_no_xrefs():
     if "error" not in entry:
         assert entry["signatures"] is not None
         assert entry["total_xrefs"] == 0
+        assert "truncated" not in entry
+
+
+@test(binary="crackme03.elf")
+def test_find_xref_signatures_respects_budget_params():
+    """find_xref_signatures accepts max_xrefs and timeout_sec budget params."""
+    result = find_xref_signatures("0x2004", top=2, max_xrefs=1, timeout_sec=10.0)
+    assert_is_list(result, min_length=1)
+    entry = result[0]
+    assert "error" not in entry
+    assert entry["signatures"] is not None
+    assert len(entry["signatures"]) <= 2
+    if entry.get("truncated"):
+        assert entry["scanned_xrefs"] <= 1
 
 
 # ============================================================================
