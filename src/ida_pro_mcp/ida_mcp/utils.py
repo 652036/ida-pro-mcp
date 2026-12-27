@@ -1010,6 +1010,8 @@ _REGEX_BACKREF_OPS = frozenset(
 )
 _REGEX_SUBPATTERN_OP = getattr(_re_parser, "SUBPATTERN", None)
 _REGEX_BRANCH_OP = getattr(_re_parser, "BRANCH", None)
+_REGEX_ATOMIC_GROUP_OP = getattr(_re_parser, "ATOMIC_GROUP", None)
+_REGEX_AT_OP = getattr(_re_parser, "AT", None)
 _REGEX_ASSERT_OPS = frozenset(
     op
     for op in (
@@ -1021,28 +1023,19 @@ _REGEX_ASSERT_OPS = frozenset(
 _REGEX_MAXREPEAT = getattr(_re_parser, "MAXREPEAT", 2**32 - 1)
 
 
-_REGEX_BROAD_OPS = tuple(
-    op
-    for op in (
-        getattr(_re_parser, "ANY", None),
-        getattr(_re_parser, "IN", None),
-        getattr(_re_parser, "NOT_LITERAL", None),
-    )
-    if op is not None
-)
+class _RegexWalkState:
+    __slots__ = ("unbounded_seen", "prev_was_unbounded")
 
+    def __init__(
+        self,
+        unbounded_seen: int = 0,
+        prev_was_unbounded: bool = False,
+    ) -> None:
+        self.unbounded_seen = unbounded_seen
+        self.prev_was_unbounded = prev_was_unbounded
 
-def _contains_broad_atom(nodes: Any) -> bool:
-    for op, av in nodes:
-        if op in _REGEX_BROAD_OPS:
-            return True
-        if op == _REGEX_SUBPATTERN_OP and _contains_broad_atom(av[3]):
-            return True
-        if op == _REGEX_BRANCH_OP and any(_contains_broad_atom(b) for b in av[1]):
-            return True
-        if op in _REGEX_REPEAT_OPS and _contains_broad_atom(av[2]):
-            return True
-    return False
+    def copy(self) -> "_RegexWalkState":
+        return _RegexWalkState(self.unbounded_seen, self.prev_was_unbounded)
 
 
 def _validate_regex_ast(
@@ -1051,9 +1044,10 @@ def _validate_regex_ast(
     in_quantifier: bool = False,
     in_multi_quantifier: bool = False,
     allow_chained_unbounded: bool = True,
+    state: _RegexWalkState | None = None,
 ) -> None:
-    unbounded_broad_seen = 0
-    prev_was_unbounded_broad = False
+    if state is None:
+        state = _RegexWalkState()
     for op, av in nodes:
         if op in _REGEX_BACKREF_OPS:
             raise ValueError("Unsafe regex: backreferences are not allowed")
@@ -1063,24 +1057,25 @@ def _validate_regex_ast(
                 raise ValueError("Unsafe regex: nested quantifiers are not allowed")
             is_multi = max_r == _REGEX_MAXREPEAT or max_r > 1
             is_unbounded = max_r == _REGEX_MAXREPEAT or max_r > 10
-            if is_unbounded and _contains_broad_atom(subpattern):
-                if allow_chained_unbounded and prev_was_unbounded_broad:
+            if is_unbounded:
+                if allow_chained_unbounded and state.prev_was_unbounded:
                     raise ValueError(
                         "Unsafe regex: adjacent overlapping unbounded quantifiers are not allowed"
                     )
-                unbounded_broad_seen += 1
-                if allow_chained_unbounded and unbounded_broad_seen > 2:
+                state.unbounded_seen += 1
+                if allow_chained_unbounded and state.unbounded_seen > 2:
                     raise ValueError(
                         "Unsafe regex: too many chained overlapping unbounded quantifiers"
                     )
-                prev_was_unbounded_broad = True
+                state.prev_was_unbounded = True
             else:
-                prev_was_unbounded_broad = False
+                state.prev_was_unbounded = False
             _validate_regex_ast(
                 subpattern,
                 in_quantifier=True,
                 in_multi_quantifier=is_multi,
                 allow_chained_unbounded=False,
+                state=_RegexWalkState(),
             )
         elif op == _REGEX_SUBPATTERN_OP:
             _validate_regex_ast(
@@ -1088,31 +1083,51 @@ def _validate_regex_ast(
                 in_quantifier=in_quantifier,
                 in_multi_quantifier=in_multi_quantifier,
                 allow_chained_unbounded=allow_chained_unbounded,
+                state=state,
             )
-            prev_was_unbounded_broad = False
+        elif _REGEX_ATOMIC_GROUP_OP is not None and op == _REGEX_ATOMIC_GROUP_OP:
+            _validate_regex_ast(
+                av,
+                in_quantifier=in_quantifier,
+                in_multi_quantifier=in_multi_quantifier,
+                allow_chained_unbounded=allow_chained_unbounded,
+                state=state,
+            )
         elif op == _REGEX_BRANCH_OP:
             if in_multi_quantifier:
                 raise ValueError(
                     "Unsafe regex: alternation inside repeated quantifier is not allowed"
                 )
+            max_unbounded_seen = state.unbounded_seen
+            any_prev_was_unbounded = False
             for branch in av[1]:
+                branch_state = state.copy()
                 _validate_regex_ast(
                     branch,
                     in_quantifier=in_quantifier,
                     in_multi_quantifier=in_multi_quantifier,
                     allow_chained_unbounded=allow_chained_unbounded,
+                    state=branch_state,
                 )
-            prev_was_unbounded_broad = False
+                if branch_state.unbounded_seen > max_unbounded_seen:
+                    max_unbounded_seen = branch_state.unbounded_seen
+                if branch_state.prev_was_unbounded:
+                    any_prev_was_unbounded = True
+            state.unbounded_seen = max_unbounded_seen
+            state.prev_was_unbounded = any_prev_was_unbounded
         elif op in _REGEX_ASSERT_OPS:
             _validate_regex_ast(
                 av[1],
                 in_quantifier=in_quantifier,
                 in_multi_quantifier=in_multi_quantifier,
-                allow_chained_unbounded=False,
+                allow_chained_unbounded=allow_chained_unbounded,
+                state=_RegexWalkState(),
             )
-            prev_was_unbounded_broad = False
+        elif _REGEX_AT_OP is not None and op == _REGEX_AT_OP:
+            # Zero-width anchors do not separate adjacent quantifiers.
+            continue
         else:
-            prev_was_unbounded_broad = False
+            state.prev_was_unbounded = False
 
 
 def compile_safe_regex(

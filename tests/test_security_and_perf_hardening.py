@@ -593,6 +593,17 @@ class SafeRegexAndDeadlineTests(unittest.TestCase):
                 "(a|a){10}(a|a){10}X",
                 ".*.*.*X",
                 "a.*.*b",
+                "(.*)(.*)(.*)(.*)(.*)Z",
+                "(.*)_(.*)_(.*)Z",
+                "(?s:.*)(?s:.*)(?s:.*)Z",
+                "(?:.*|x)(?:.*|x)(?:.*|x)Z",
+                "(?:.*|x)_(?:.*|x)_(?:.*|x)Z",
+                "a+(?:|b)c+",
+                "a*a*a*a*a*a*a*b",
+                "(a+)(a+)",
+                "a+_b+_c+",
+                "(.*)()(.*)",
+                r"a*\Ba*",
                 "a" * 600,
             ):
                 with self.subTest(pattern=bad):
@@ -602,23 +613,53 @@ class SafeRegexAndDeadlineTests(unittest.TestCase):
             # Valid regexes still work
             rx = utils.compile_safe_regex(r"^(?:sub|func)_[0-9a-f]+$", re.IGNORECASE)
             self.assertIsNotNone(rx.search("sub_401000"))
+            for good, sample in (
+                (r"^a+$", "a" * 22),
+                (r"foo.*bar.*baz", "foo_123_bar_456_baz"),
+                (r"^sub_[0-9a-f]+_[0-9]+$", "sub_401000_42"),
+                (r"(?:foo.*bar|baz.*qux|alpha.*beta)", "alpha_1_beta"),
+                (r"([a-z]+)_([0-9a-f]+)", "func_deadbeef"),
+                (r"^(?!.*debug).*main$", "release_main"),
+            ):
+                with self.subTest(valid_pattern=good):
+                    compiled = utils.compile_safe_regex(good)
+                    self.assertIsNotNone(compiled.search(sample))
 
             # compile_pattern_matcher rejects unsafe regex & overlong glob
-            with self.assertRaises(ValueError):
-                utils.compile_pattern_matcher("/(a+)+$/")
-            with self.assertRaises(ValueError):
-                utils.compile_pattern_matcher("*" * 600)
+            for bad_matcher in (
+                "/(a+)+$/",
+                "/(.*)(.*)(.*)(.*)(.*)Z/",
+                "/(?s:.*)(?s:.*)(?s:.*)Z/",
+                "/(?:.*|x)(?:.*|x)(?:.*|x)Z/",
+                "/a*a*a*a*a*a*a*b/",
+                "*" * 600,
+            ):
+                with self.subTest(bad_matcher=bad_matcher):
+                    with self.assertRaises(ValueError):
+                        utils.compile_pattern_matcher(bad_matcher)
 
-            # find_regex rejects (a+)+$ in < 100ms
+            # find_regex rejects ReDoS & bypass patterns in < 50ms while allowing benign ^a+$
             orig_cache = api_core._get_strings_cache
             try:
-                api_core._get_strings_cache = lambda: [(0x401000, "a" * 25 + "!")]
-                t0 = time.monotonic()
-                res = api_core.find_regex.__wrapped__(pattern="(a+)+$")
-                elapsed = time.monotonic() - t0
-                self.assertLess(elapsed, 0.1)
-                self.assertIsInstance(res, rpc_mod.ToolErrorResult)
-                self.assertIn("error", res)
+                api_core._get_strings_cache = lambda: [(0x401000, "a" * 22)]
+                res_ok = api_core.find_regex.__wrapped__(pattern="^a+$")
+                self.assertNotIsInstance(res_ok, rpc_mod.ToolErrorResult)
+                self.assertEqual(res_ok["n"], 1)
+
+                for bad_pat in (
+                    "(a+)+$",
+                    "(.*)(.*)(.*)(.*)(.*)Z",
+                    "(?s:.*)(?s:.*)(?s:.*)Z",
+                    "(?:.*|x)(?:.*|x)(?:.*|x)Z",
+                    "a*a*a*a*a*a*a*b",
+                ):
+                    with self.subTest(find_regex_pattern=bad_pat):
+                        t0 = time.monotonic()
+                        res = api_core.find_regex.__wrapped__(pattern=bad_pat)
+                        elapsed = time.monotonic() - t0
+                        self.assertLess(elapsed, 0.05)
+                        self.assertIsInstance(res, rpc_mod.ToolErrorResult)
+                        self.assertIn("Invalid regex", res["error"])
 
                 # Deadline check bails cleanly inside find_regex loop
                 api_core._get_strings_cache = lambda: [
@@ -635,10 +676,18 @@ class SafeRegexAndDeadlineTests(unittest.TestCase):
             finally:
                 api_core._get_strings_cache = orig_cache
 
-            # search_text rejects ReDoS pattern with ToolErrorResult
-            res_st = api_core.search_text.__wrapped__(pattern="(a+)+$", regex=True)
-            self.assertIsInstance(res_st, rpc_mod.ToolErrorResult)
-            self.assertIn("error", res_st)
+            # search_text rejects ReDoS & bypass patterns with ToolErrorResult
+            for bad_pat in (
+                "(a+)+$",
+                "(.*)(.*)(.*)(.*)(.*)Z",
+                "(?s:.*)(?s:.*)(?s:.*)Z",
+                "(?:.*|x)(?:.*|x)(?:.*|x)Z",
+                "a*a*a*a*a*a*a*b",
+            ):
+                with self.subTest(search_text_pattern=bad_pat):
+                    res_st = api_core.search_text.__wrapped__(pattern=bad_pat, regex=True)
+                    self.assertIsInstance(res_st, rpc_mod.ToolErrorResult)
+                    self.assertIn("invalid regex", res_st["error"].lower())
 
             # list_funcs and func_query reject ReDoS patterns cleanly with empty page
             stubs["idautils"].Functions = lambda: [0x401000]
