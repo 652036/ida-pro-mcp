@@ -604,6 +604,12 @@ class SafeRegexAndDeadlineTests(unittest.TestCase):
                 "a+_b+_c+",
                 "(.*)()(.*)",
                 r"a*\Ba*",
+                ("a{0,10}" * 5) + "b",
+                ("a{0,10}" * 9) + "b",
+                ("a?" * 24) + ("a" * 24) + "b",
+                ("(?:a|a)" * 22) + "b",
+                "a+a?a+",
+                "a+a{0,3}a+",
                 "a" * 600,
             ):
                 with self.subTest(pattern=bad):
@@ -632,17 +638,27 @@ class SafeRegexAndDeadlineTests(unittest.TestCase):
                 "/(?s:.*)(?s:.*)(?s:.*)Z/",
                 "/(?:.*|x)(?:.*|x)(?:.*|x)Z/",
                 "/a*a*a*a*a*a*a*b/",
+                f"/{'a{0,10}' * 9}b/",
+                f"/{'a?' * 24}{'a' * 24}b/",
+                f"/{'(?:a|a)' * 22}b/",
                 "*" * 600,
             ):
                 with self.subTest(bad_matcher=bad_matcher):
                     with self.assertRaises(ValueError):
                         utils.compile_pattern_matcher(bad_matcher)
 
+            # Verify fnmatch.translate / glob matching stays linear on Python 3.11+
+            if sys.version_info >= (3, 11):
+                glob_matcher = utils.compile_pattern_matcher("*a" * 12 + "*b")
+                t0 = time.monotonic()
+                self.assertFalse(glob_matcher("a" * 60 + "x"))
+                self.assertLess(time.monotonic() - t0, 0.05)
+
             # find_regex rejects ReDoS & bypass patterns in < 50ms while allowing benign ^a+$
             orig_cache = api_core._get_strings_cache
             try:
-                api_core._get_strings_cache = lambda: [(0x401000, "a" * 22)]
-                res_ok = api_core.find_regex.__wrapped__(pattern="^a+$")
+                api_core._get_strings_cache = lambda: [(0x401000, "a" * 25 + "x")]
+                res_ok = api_core.find_regex.__wrapped__(pattern="^a+x$")
                 self.assertNotIsInstance(res_ok, rpc_mod.ToolErrorResult)
                 self.assertEqual(res_ok["n"], 1)
 
@@ -652,6 +668,9 @@ class SafeRegexAndDeadlineTests(unittest.TestCase):
                     "(?s:.*)(?s:.*)(?s:.*)Z",
                     "(?:.*|x)(?:.*|x)(?:.*|x)Z",
                     "a*a*a*a*a*a*a*b",
+                    ("a{0,10}" * 9) + "b",
+                    ("a?" * 24) + ("a" * 24) + "b",
+                    ("(?:a|a)" * 22) + "b",
                 ):
                     with self.subTest(find_regex_pattern=bad_pat):
                         t0 = time.monotonic()

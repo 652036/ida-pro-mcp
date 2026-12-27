@@ -166,6 +166,8 @@ class StructFieldQuery(TypedDict):
 
     struct: Annotated[str, "Structure name"]
     field: Annotated[str, "Field name"]
+    offset: NotRequired[Annotated[int, "Start index (default: 0)"]]
+    count: NotRequired[Annotated[int, "Max results (default: 200)"]]
 
 
 class XrefQuery(TypedDict):
@@ -180,6 +182,7 @@ class XrefQuery(TypedDict):
     dedup: NotRequired[Annotated[bool, "Deduplicate by addr/type"]]
     sort_by: NotRequired[Annotated[str, "Sort: addr|type"]]
     descending: NotRequired[Annotated[bool, "Descending"]]
+    max_scan: NotRequired[Annotated[int, "Max xrefs to scan before truncating"]]
 
 
 class ListQuery(TypedDict, total=False):
@@ -219,6 +222,9 @@ class EntityQuery(TypedDict):
     sort_by: NotRequired[Annotated[str, "Sort: addr|name|size|length"]]
     descending: NotRequired[Annotated[bool, "Descending"]]
     fields: NotRequired[Annotated[list[str], "Projection field list"]]
+    include_total: NotRequired[
+        Annotated[bool, "Include total count (default: True; False allows early exit)"]
+    ]
 
 
 class FuncProfileQuery(TypedDict, total=False):
@@ -808,6 +814,42 @@ def get_function(addr, *, raise_error=True):
     return Function(addr=hex(fn.start_ea), name=name, size=hex(fn.end_ea - fn.start_ea))
 
 
+def resolve_function_cached(
+    addr: int,
+    cache: dict[int, Optional[Function]],
+    *,
+    get_fn: Optional[Callable[..., Optional[Function]]] = None,
+    max_cache_size: int = 4096,
+) -> Optional[Function]:
+    """Resolve enclosing function for ``addr`` and cache Function records by ``fn.start_ea``."""
+    get_func_sdk = getattr(idaapi, "get_func", None)
+    if not callable(get_func_sdk):
+        lookup = get_fn if get_fn is not None else get_function
+        return lookup(addr, raise_error=False)
+
+    fn = get_func_sdk(addr)
+    if fn is None:
+        return None
+
+    start_ea = fn.start_ea
+    if start_ea in cache:
+        return cache[start_ea]
+
+    if get_fn is not None and get_fn is not get_function:
+        result = get_fn(start_ea, raise_error=False)
+    else:
+        from . import compat
+
+        name = compat.get_func_name(fn)
+        result = Function(
+            addr=hex(start_ea), name=name, size=hex(fn.end_ea - start_ea)
+        )
+
+    if len(cache) < max_cache_size:
+        cache[start_ea] = result
+    return result
+
+
 def get_prototype(fn: ida_funcs.func_t) -> Optional[str]:
     from . import compat
 
@@ -1023,19 +1065,38 @@ _REGEX_ASSERT_OPS = frozenset(
 _REGEX_MAXREPEAT = getattr(_re_parser, "MAXREPEAT", 2**32 - 1)
 
 
+_MAX_REGEX_BRANCH_PRODUCT = 64
+_MAX_REGEX_BACKTRACK_BUDGET = 4096
+_UNBOUNDED_QUANTIFIER_COST = 16
+
+
 class _RegexWalkState:
-    __slots__ = ("unbounded_seen", "prev_was_unbounded")
+    __slots__ = (
+        "unbounded_seen",
+        "prev_was_unbounded",
+        "backtrack_budget",
+        "branch_product",
+    )
 
     def __init__(
         self,
         unbounded_seen: int = 0,
         prev_was_unbounded: bool = False,
+        backtrack_budget: int = 1,
+        branch_product: int = 1,
     ) -> None:
         self.unbounded_seen = unbounded_seen
         self.prev_was_unbounded = prev_was_unbounded
+        self.backtrack_budget = backtrack_budget
+        self.branch_product = branch_product
 
     def copy(self) -> "_RegexWalkState":
-        return _RegexWalkState(self.unbounded_seen, self.prev_was_unbounded)
+        return _RegexWalkState(
+            self.unbounded_seen,
+            self.prev_was_unbounded,
+            self.backtrack_budget,
+            self.branch_product,
+        )
 
 
 def _validate_regex_ast(
@@ -1052,11 +1113,23 @@ def _validate_regex_ast(
         if op in _REGEX_BACKREF_OPS:
             raise ValueError("Unsafe regex: backreferences are not allowed")
         if op in _REGEX_REPEAT_OPS:
-            _min_r, max_r, subpattern = av
+            min_r, max_r, subpattern = av
             if in_quantifier:
                 raise ValueError("Unsafe regex: nested quantifiers are not allowed")
             is_multi = max_r == _REGEX_MAXREPEAT or max_r > 1
             is_unbounded = max_r == _REGEX_MAXREPEAT or max_r > 10
+            is_variable = min_r != max_r
+            if is_variable:
+                step_cost = (
+                    _UNBOUNDED_QUANTIFIER_COST
+                    if max_r == _REGEX_MAXREPEAT
+                    else (max_r - min_r + 1)
+                )
+                state.backtrack_budget *= step_cost
+                if state.backtrack_budget > _MAX_REGEX_BACKTRACK_BUDGET:
+                    raise ValueError(
+                        "Unsafe regex: backtracking complexity budget exceeded"
+                    )
             if is_unbounded:
                 if allow_chained_unbounded and state.prev_was_unbounded:
                     raise ValueError(
@@ -1068,7 +1141,8 @@ def _validate_regex_ast(
                         "Unsafe regex: too many chained overlapping unbounded quantifiers"
                     )
                 state.prev_was_unbounded = True
-            else:
+            elif not is_variable and min_r > 0:
+                # Only fixed non-empty repeats separate adjacent unbounded quantifiers.
                 state.prev_was_unbounded = False
             _validate_regex_ast(
                 subpattern,
@@ -1098,9 +1172,24 @@ def _validate_regex_ast(
                 raise ValueError(
                     "Unsafe regex: alternation inside repeated quantifier is not allowed"
                 )
+            branches = av[1]
+            branch_count = len(branches)
+            if branch_count > 1:
+                state.branch_product *= branch_count
+                if state.branch_product > _MAX_REGEX_BRANCH_PRODUCT:
+                    raise ValueError(
+                        "Unsafe regex: too many sequential alternation branches"
+                    )
+                state.backtrack_budget *= branch_count
+                if state.backtrack_budget > _MAX_REGEX_BACKTRACK_BUDGET:
+                    raise ValueError(
+                        "Unsafe regex: backtracking complexity budget exceeded"
+                    )
             max_unbounded_seen = state.unbounded_seen
+            max_backtrack_budget = state.backtrack_budget
+            max_branch_product = state.branch_product
             any_prev_was_unbounded = False
-            for branch in av[1]:
+            for branch in branches:
                 branch_state = state.copy()
                 _validate_regex_ast(
                     branch,
@@ -1111,9 +1200,15 @@ def _validate_regex_ast(
                 )
                 if branch_state.unbounded_seen > max_unbounded_seen:
                     max_unbounded_seen = branch_state.unbounded_seen
+                if branch_state.backtrack_budget > max_backtrack_budget:
+                    max_backtrack_budget = branch_state.backtrack_budget
+                if branch_state.branch_product > max_branch_product:
+                    max_branch_product = branch_state.branch_product
                 if branch_state.prev_was_unbounded:
                     any_prev_was_unbounded = True
             state.unbounded_seen = max_unbounded_seen
+            state.backtrack_budget = max_backtrack_budget
+            state.branch_product = max_branch_product
             state.prev_was_unbounded = any_prev_was_unbounded
         elif op in _REGEX_ASSERT_OPS:
             _validate_regex_ast(

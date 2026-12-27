@@ -23,7 +23,9 @@ from .utils import (
     normalize_list_input,
     normalize_dict_list,
     get_function,
+    resolve_function_cached,
     get_prototype,
+    resolve_page_bounds,
     paginate,
     pattern_filter,
     compile_pattern_matcher,
@@ -194,6 +196,7 @@ class XrefQueryResult(TypedDict, total=False):
     data: list[XrefQueryRow]
     next_offset: int | None
     total: int
+    truncated: bool
     message: str
     error: str | None
 
@@ -202,6 +205,9 @@ class StructFieldXrefsResult(TypedDict, total=False):
     struct: str
     field: str
     xrefs: list[Xref]
+    more: bool
+    xref_count: int
+    next_offset: int | None
     message: str
     error: str
 
@@ -1497,6 +1503,9 @@ def xrefs_to(
     return results
 
 
+_DEFAULT_XREF_QUERY_MAX_SCAN = 10_000
+
+
 @tool
 @idasync
 def xref_query(
@@ -1519,6 +1528,12 @@ def xref_query(
         dedup = bool(query.get("dedup", True))
         sort_by = str(query.get("sort_by", "addr") or "addr")
         descending = bool(query.get("descending", False))
+        eff_offset, eff_count = resolve_page_bounds(offset, count)
+        raw_max_scan = query.get("max_scan")
+        if raw_max_scan is not None:
+            max_scan = _clamp_int(raw_max_scan, _DEFAULT_XREF_QUERY_MAX_SCAN, 1, 2_000_000_000)
+        else:
+            max_scan = max(_DEFAULT_XREF_QUERY_MAX_SCAN, eff_offset + eff_count + 1)
 
         if direction not in {"to", "from", "both"}:
             direction = "both"
@@ -1538,77 +1553,82 @@ def xref_query(
             if not ida_bytes.is_mapped(target):
                 raise ValueError(f"Address not mapped: {q}")
 
-            rows: list[dict] = []
+            # Lightweight tuples: (addr_int, dir_code [0=to, 1=from], type_code [0=code, 1=data])
+            raw_rows: list[tuple[int, int, int]] = []
+            seen: set[tuple[int, int, int]] | None = set() if dedup else None
+            scanned = 0
+            truncated = False
+            want_code = xref_type == "code"
+            filter_type = xref_type != "any"
+
             if direction in {"to", "both"}:
                 for xr in idautils.XrefsTo(target, 0):
-                    kind = "code" if xr.iscode else "data"
-                    if xref_type != "any" and kind != xref_type:
+                    if scanned >= max_scan:
+                        truncated = True
+                        break
+                    scanned += 1
+                    is_code = bool(xr.iscode)
+                    if filter_type and is_code != want_code:
                         continue
-                    row = {
-                        "direction": "to",
-                        "addr": hex(xr.frm),
-                        "from": hex(xr.frm),
-                        "to": hex(target),
-                        "type": kind,
-                        "_fn_ea": xr.frm,
-                    }
-                    rows.append(row)
+                    item = (int(xr.frm), 0, 0 if is_code else 1)
+                    if seen is not None:
+                        if item in seen:
+                            continue
+                        seen.add(item)
+                    raw_rows.append(item)
 
-            if direction in {"from", "both"}:
+            if not truncated and direction in {"from", "both"}:
                 for xr in idautils.XrefsFrom(target, 0):
-                    kind = "code" if xr.iscode else "data"
-                    if xref_type != "any" and kind != xref_type:
+                    if scanned >= max_scan:
+                        truncated = True
+                        break
+                    scanned += 1
+                    is_code = bool(xr.iscode)
+                    if filter_type and is_code != want_code:
                         continue
-                    row = {
-                        "direction": "from",
-                        "addr": hex(xr.to),
-                        "from": hex(target),
-                        "to": hex(xr.to),
-                        "type": kind,
-                        "_fn_ea": xr.to,
-                    }
-                    rows.append(row)
-
-            if dedup:
-                seen = set()
-                deduped = []
-                for row in rows:
-                    key = (row["direction"], row["from"], row["to"], row["type"])
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    deduped.append(row)
-                rows = deduped
+                    item = (int(xr.to), 1, 0 if is_code else 1)
+                    if seen is not None:
+                        if item in seen:
+                            continue
+                        seen.add(item)
+                    raw_rows.append(item)
 
             if sort_by == "type":
-                rows.sort(
-                    key=lambda r: (str(r.get("type", "")), int(str(r["addr"]), 16)),
-                    reverse=descending,
-                )
+                raw_rows.sort(key=lambda r: (r[2], r[0]), reverse=descending)
             else:
-                rows.sort(key=lambda r: int(str(r["addr"]), 16), reverse=descending)
+                raw_rows.sort(key=lambda r: r[0], reverse=descending)
 
-            page = paginate(rows, offset, count)
+            page = paginate(raw_rows, offset, count)
             fn_cache: dict[int, Function | None] = {}
+            target_hex = hex(target)
             page_data: list[dict] = []
-            for row in page["data"]:
-                fn_ea = row.pop("_fn_ea")
+            for addr_int, dir_code, type_code in page["data"]:
+                addr_hex = hex(addr_int)
+                row: dict[str, Any] = {
+                    "direction": "to" if dir_code == 0 else "from",
+                    "addr": addr_hex,
+                    "from": addr_hex if dir_code == 0 else target_hex,
+                    "to": target_hex if dir_code == 0 else addr_hex,
+                    "type": "code" if type_code == 0 else "data",
+                }
                 if include_fn:
-                    if fn_ea not in fn_cache:
-                        fn_cache[fn_ea] = get_function(fn_ea, raise_error=False)
-                    row["fn"] = fn_cache[fn_ea]
+                    row["fn"] = resolve_function_cached(
+                        addr_int, fn_cache, get_fn=get_function
+                    )
                 page_data.append(row)
             page_result: XrefQueryResult = {
                 "target": q,
-                "resolved_addr": hex(target),
+                "resolved_addr": target_hex,
                 "direction": direction,
                 "xref_type": xref_type,
                 "data": page_data,
                 "next_offset": page["next_offset"],
-                "total": len(rows),
+                "total": len(raw_rows),
                 "error": None,
             }
-            if len(rows) == 0:
+            if truncated:
+                page_result["truncated"] = True
+            if len(raw_rows) == 0:
                 page_result["message"] = "No cross-references to this address"
             results.append(page_result)
         except Exception as e:
@@ -1696,20 +1716,43 @@ def xrefs_to_field(
                 )
                 continue
 
-            xrefs = []
+            raw_offset = query.get("offset", 0)
+            raw_count = query.get("count", 200)
+            offset_val = 0 if raw_offset is None else int(raw_offset)
+            count_val = 200 if raw_count is None else int(raw_count)
+            offset, eff_count = resolve_page_bounds(offset_val, count_val)
+            end_idx = offset + eff_count
+
+            xrefs: list[Xref] = []
+            fn_cache: dict[int, Function | None] = {}
+            seen_idx = 0
+            has_more = False
             xref: ida_xref.xrefblk_t
             for xref in idautils.XrefsTo(tid):
-                xrefs += [
-                    Xref(
-                        addr=hex(xref.frm),
-                        type="code" if xref.iscode else "data",
-                        fn=get_function(xref.frm, raise_error=False),
+                if seen_idx < offset:
+                    seen_idx += 1
+                    continue
+                if seen_idx < end_idx:
+                    xrefs.append(
+                        Xref(
+                            addr=hex(xref.frm),
+                            type="code" if xref.iscode else "data",
+                            fn=resolve_function_cached(
+                                xref.frm, fn_cache, get_fn=get_function
+                            ),
+                        )
                     )
-                ]
+                    seen_idx += 1
+                    continue
+                has_more = True
+                break
             field_result: StructFieldXrefsResult = {
                 "struct": struct_name,
                 "field": field_name,
                 "xrefs": xrefs,
+                "more": has_more,
+                "xref_count": len(xrefs),
+                "next_offset": end_idx if has_more else None,
             }
             if not xrefs:
                 field_result["message"] = "No cross-references to this struct field"
