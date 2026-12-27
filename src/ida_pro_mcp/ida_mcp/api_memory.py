@@ -69,6 +69,7 @@ class IntWriteResult(TypedDict):
 _DEFAULT_MAX_READ_BYTES = 1024 * 1024  # 1 MiB
 _DEFAULT_MAX_STRING_BYTES = 65536  # 64 KiB
 _DEFAULT_MAX_BATCH_ITEMS = 256
+_DEFAULT_MAX_GLOBAL_BYTES = 8192  # Leave room for hex formatting in the RPC response.
 
 
 def _get_memory_limit(env_name: str, default: int) -> int:
@@ -316,26 +317,35 @@ def _read_global_variable_value(
             raw = raw[:effective_limit]
         return_string = raw.decode("utf-8", errors="replace").strip()
         if truncated:
-            return_string += f"... [truncated to {effective_limit} bytes]"
+            return f'"{return_string}"... [truncated to {effective_limit} bytes]', len(raw)
         return f'"{return_string}"', len(raw)
 
     if size < 0:
         raise ValueError(f"Invalid size: {size} (must be non-negative)")
-    if size > max_read_bytes:
+    scalar = size in (1, 2, 4, 8)
+    max_preview = _get_memory_limit("IDA_MCP_MAX_GLOBAL_BYTES", _DEFAULT_MAX_GLOBAL_BYTES)
+    read_size = size if scalar else min(size, max_preview)
+    if read_size > max_read_bytes:
         raise ValueError(
-            f"Requested size {size} exceeds maximum {max_read_bytes} bytes "
+            f"Requested size {read_size} exceeds maximum {max_read_bytes} bytes "
             "(configure via IDA_MCP_MAX_READ_BYTES)"
         )
-    if size > remaining_bytes:
+    if read_size > remaining_bytes:
         raise ValueError(
-            f"Requested size {size} exceeds remaining batch budget {remaining_bytes} bytes "
+            f"Requested size {read_size} exceeds remaining batch budget {remaining_bytes} bytes "
             "(configure via IDA_MCP_MAX_BATCH_READ_BYTES or IDA_MCP_MAX_READ_BYTES)"
         )
 
-    if size in (1, 2, 4, 8):
+    if scalar:
         return hex(read_int_bss_safe(ea, size)), size
-    raw_bytes = read_bytes_bss_safe(ea, size)
-    return " ".join(hex(b) for b in raw_bytes), len(raw_bytes)
+    raw_bytes = read_bytes_bss_safe(ea, read_size)
+    preview = " ".join(hex(b) for b in raw_bytes)
+    if read_size < size:
+        preview += (
+            f" ... [truncated: showing {read_size} of {size} bytes; "
+            "use get_bytes for specific slices]"
+        )
+    return preview, len(raw_bytes)
 
 
 def get_global_variable_value_internal(ea: int) -> str:
