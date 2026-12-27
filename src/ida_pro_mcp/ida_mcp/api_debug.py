@@ -20,6 +20,11 @@ import ida_kernwin
 import ida_name
 import idaapi
 
+from .api_memory import (
+    _check_batch_byte_budget,
+    _get_batch_byte_limit,
+    _validate_batch_item_limit,
+)
 from .rpc import tool, unsafe, ext
 from .sync import idasync, keep_batch, get_pre_call_batch, IDAError
 from .utils import (
@@ -958,23 +963,35 @@ def dbg_read(
     """Read debuggee memory from one or more regions."""
 
     regions = normalize_dict_list(regions)
+    _validate_batch_item_limit(regions, "regions")
     dbg_ensure_active()
     max_read_bytes = _get_max_dbg_read_bytes()
+    max_batch_bytes = _get_batch_byte_limit(
+        "IDA_MCP_MAX_DBG_BATCH_READ_BYTES", max_read_bytes
+    )
+    total_bytes_read = 0
     results = []
 
     for region in regions:
         try:
             addr = parse_address(region["addr"])
             size = region["size"]
-            if size < 0:
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
                 raise ValueError(f"Invalid size: {size} (must be non-negative)")
             if size > max_read_bytes:
                 raise ValueError(
                     f"Requested size {size} exceeds maximum {max_read_bytes} bytes "
                     "(configure via IDA_MCP_MAX_DBG_READ_BYTES)"
                 )
+            _check_batch_byte_budget(
+                size,
+                total_bytes_read,
+                max_batch_bytes,
+                "IDA_MCP_MAX_DBG_BATCH_READ_BYTES or IDA_MCP_MAX_DBG_READ_BYTES",
+            )
 
             data = idaapi.dbg_read_memory(addr, size)
+            total_bytes_read += size
             if data:
                 results.append(
                     {
