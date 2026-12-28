@@ -1472,12 +1472,25 @@ def refresh_decompiler_widget():
 def refresh_decompiler_ctext(fn_addr: int):
     if not ida_hexrays.init_hexrays_plugin():
         return
-    error = ida_hexrays.hexrays_failure_t()
-    cfunc: ida_hexrays.cfunc_t = ida_hexrays.decompile_func(
-        fn_addr, error, ida_hexrays.DECOMP_WARNINGS
-    )
-    if cfunc:
-        cfunc.refresh_func_ctext()
+    ida_hexrays.mark_cfunc_dirty(fn_addr)
+    get_widget = getattr(ida_kernwin, "get_current_widget", None)
+    get_vdui = getattr(ida_hexrays, "get_widget_vdui", None)
+    if not callable(get_widget) or not callable(get_vdui):
+        return
+    widget = get_widget()
+    if widget is None:
+        return
+    vu = get_vdui(widget)
+    if vu is None:
+        return
+    cfunc = getattr(vu, "cfunc", None)
+    if cfunc is None or getattr(cfunc, "entry_ea", None) != fn_addr:
+        return
+    refresh_view = getattr(vu, "refresh_view", None)
+    if callable(refresh_view):
+        refresh_view(True)
+    else:
+        vu.refresh_ctext()
 
 
 class my_modifier_t(ida_hexrays.user_lvar_modifier_t):
@@ -1835,10 +1848,7 @@ def extract_function_strings(ea: int) -> list[String]:
     strings = []
     seen_targets: dict[int, String | None] = {}
     for item_ea in idautils.FuncItems(func.start_ea):
-        for xref in idautils.XrefsFrom(item_ea, 0):
-            if xref.iscode:
-                continue
-            target_ea = xref.to
+        for target_ea in idautils.DataRefsFrom(item_ea):
             if target_ea in seen_targets:
                 cached = seen_targets[target_ea]
                 if cached is not None:
@@ -1904,7 +1914,7 @@ def scan_function_body(
     """Walk `idautils.FuncItems(func.start_ea)` once, extracting requested facets.
 
     Decodes each instruction at most once with `idaapi.decode_insn`, iterates
-    `idautils.XrefsFrom` at most once per item, and deduplicates targets before
+    `idautils.DataRefsFrom` at most once per item, and deduplicates targets before
     calling `idaapi.get_func`, `idaapi.is_loaded`, or string lookups.
     """
     if func is None:
@@ -2000,10 +2010,7 @@ def scan_function_body(
                                 )
 
         if need_xrefs:
-            for xref in idautils.XrefsFrom(item_ea, 0):
-                if xref.iscode:
-                    continue
-                target_ea = xref.to
+            for target_ea in idautils.DataRefsFrom(item_ea):
                 if include_strings:
                     if target_ea in seen_string_targets:
                         cached = seen_string_targets[target_ea]

@@ -970,10 +970,9 @@ class AnalyzeBatchSinglePassTests(unittest.TestCase):
                 return iter(insns)
 
             stubs["idautils"].FuncItems = fake_func_items
-            stubs["idautils"].XrefsFrom = lambda ea, _f=0: (
-                [types.SimpleNamespace(iscode=False, to=str_target)]
-                if ea == 0x401004
-                else []
+            stubs["idautils"].DataRefsFrom = lambda ea: [str_target] if ea == 0x401004 else []
+            stubs["idautils"].XrefsFrom = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("XrefsFrom should not be called by scan_function_body")
             )
 
             def fake_decode(insn, ea):
@@ -1053,6 +1052,99 @@ class AnalyzeBatchSinglePassTests(unittest.TestCase):
                 }
             )
             self.assertEqual(func_items_calls, 0)
+
+
+class BoundedOrdinalScanAndResourceHydrationTests(unittest.TestCase):
+    def test_search_structs_types_and_structs_resources_bound_tinfo_allocations(self):
+        with _mocked_ida_env() as stubs:
+            total_types = 1000
+            tinfo_allocs = 0
+
+            class FakeUdtData:
+                def __init__(self):
+                    self.is_union = False
+
+                def size(self):
+                    return 2
+
+            class FakeTinfo:
+                def __init__(self):
+                    nonlocal tinfo_allocs
+                    tinfo_allocs += 1
+                    self._ord = 0
+
+                def get_numbered_type(self, _til, ordinal):
+                    if 1 <= ordinal <= total_types:
+                        self._ord = ordinal
+                        return True
+                    return False
+
+                def get_type_name(self):
+                    return (
+                        f"MatchStruct_{self._ord:04d}"
+                        if self._ord % 250 == 0
+                        else f"OtherStruct_{self._ord:04d}"
+                    )
+
+                def is_udt(self):
+                    return True
+
+                def get_udt_details(self, udt):
+                    udt.is_union = (self._ord % 2 == 0)
+                    return True
+
+                def get_size(self):
+                    return 16
+
+                def __str__(self):
+                    return f"struct {self.get_type_name()}"
+
+            stubs["ida_typeinf"].tinfo_t = FakeTinfo
+            stubs["ida_typeinf"].udt_type_data_t = FakeUdtData
+            stubs["ida_typeinf"].get_idati = lambda: None
+            stubs["ida_typeinf"].get_ordinal_limit = lambda *_args: total_types + 1
+            stubs["ida_typeinf"].get_numbered_type_name = (
+                lambda _til, ordinal: (
+                    f"MatchStruct_{ordinal:04d}"
+                    if ordinal % 250 == 0
+                    else f"OtherStruct_{ordinal:04d}"
+                )
+            )
+
+            api_types = importlib.import_module("ida_pro_mcp.ida_mcp.api_types")
+            api_resources = importlib.import_module("ida_pro_mcp.ida_mcp.api_resources")
+
+            # 1. search_structs only allocates tinfo_t for the 4 name-matching ordinals
+            tinfo_allocs = 0
+            found = api_types.search_structs.__wrapped__("matchstruct_")
+            self.assertEqual(len(found), 4)
+            self.assertEqual(tinfo_allocs, 4)
+
+            # 2. types_resource hydrates at most _MAX_RESOURCE_TYPES (200) tinfo_t objects
+            tinfo_allocs = 0
+            types_res = api_resources.types_resource.__wrapped__()
+            self.assertEqual(len(types_res["types"]), api_resources._MAX_RESOURCE_TYPES)
+            self.assertEqual(types_res["total"], total_types)
+            self.assertTrue(types_res["truncated"])
+            self.assertEqual(tinfo_allocs, api_resources._MAX_RESOURCE_TYPES)
+
+            # 3. structs_resource stops after _MAX_RESOURCE_STRUCTS + 1 (201) UDTs
+            tinfo_allocs = 0
+            structs_res = api_resources.structs_resource.__wrapped__()
+            self.assertEqual(len(structs_res["structs"]), api_resources._MAX_RESOURCE_STRUCTS)
+            self.assertEqual(structs_res["total"], api_resources._MAX_RESOURCE_STRUCTS + 1)
+            self.assertFalse(structs_res["total_is_exact"])
+            self.assertTrue(structs_res["truncated"])
+            self.assertEqual(tinfo_allocs, api_resources._MAX_RESOURCE_STRUCTS + 1)
+
+            # 4. Fallback without get_numbered_type_name still works cleanly
+            delattr(stubs["ida_typeinf"], "get_numbered_type_name")
+            stubs["ida_typeinf"].get_ordinal_limit = lambda *_args: 11  # 10 types
+            small_structs = api_resources.structs_resource.__wrapped__()
+            self.assertEqual(len(small_structs["structs"]), 10)
+            self.assertEqual(small_structs["total"], 10)
+            self.assertTrue(small_structs["total_is_exact"])
+            self.assertFalse(small_structs["truncated"])
 
 
 if __name__ == "__main__":

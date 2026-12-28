@@ -148,13 +148,22 @@ def types_resource() -> dict:
     """Get local types (bounded; use paginated type tools for complete listings)"""
     types = []
     total = 0
-    for ordinal in range(1, compat.get_ordinal_limit(None)):
-        tif = ida_typeinf.tinfo_t()
-        if tif.get_numbered_type(None, ordinal):
+    til = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
+    for ordinal, name in compat.iter_numbered_type_names():
+        if len(types) < _MAX_RESOURCE_TYPES:
+            tif = ida_typeinf.tinfo_t()
+            if not tif.get_numbered_type(til, ordinal):
+                continue
             total += 1
-            if len(types) < _MAX_RESOURCE_TYPES:
-                name = tif.get_type_name()
-                types.append({"ordinal": ordinal, "name": name, "type": str(tif)})
+            types.append(
+                {
+                    "ordinal": ordinal,
+                    "name": tif.get_type_name() or name,
+                    "type": str(tif),
+                }
+            )
+        else:
+            total += 1
     return {
         "types": types,
         "total": total,
@@ -169,27 +178,33 @@ def structs_resource() -> dict:
     """Get structures/unions (bounded; use paginated type tools for complete listings)"""
     structs = []
     total = 0
-    limit = compat.get_ordinal_limit()
-    for ordinal in range(1, limit):
+    truncated = False
+    til = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
+    for ordinal, name in compat.iter_numbered_type_names():
         tif = ida_typeinf.tinfo_t()
-        if tif.get_numbered_type(None, ordinal) and tif.is_udt():
-            total += 1
-            if len(structs) < _MAX_RESOURCE_STRUCTS:
-                udt_data = ida_typeinf.udt_type_data_t()
-                is_union = False
-                if tif.get_udt_details(udt_data):
-                    is_union = udt_data.is_union
-                structs.append(
-                    {
-                        "name": tif.get_type_name(),
-                        "size": hex(tif.get_size()),
-                        "is_union": is_union,
-                    }
-                )
+        if not tif.get_numbered_type(til, ordinal) or not tif.is_udt():
+            continue
+        total += 1
+        if len(structs) < _MAX_RESOURCE_STRUCTS:
+            udt_data = ida_typeinf.udt_type_data_t()
+            is_union = False
+            if tif.get_udt_details(udt_data):
+                is_union = udt_data.is_union
+            structs.append(
+                {
+                    "name": tif.get_type_name() or name,
+                    "size": hex(tif.get_size()),
+                    "is_union": is_union,
+                }
+            )
+        else:
+            truncated = True
+            break
     return {
         "structs": structs,
         "total": total,
-        "truncated": total > _MAX_RESOURCE_STRUCTS,
+        "total_is_exact": not truncated,
+        "truncated": truncated,
         "limit": _MAX_RESOURCE_STRUCTS,
     }
 

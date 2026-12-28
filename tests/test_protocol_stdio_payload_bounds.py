@@ -722,10 +722,20 @@ class ResourceErrorsTruncationAndBoundsTests(unittest.TestCase):
 
             structs_res = api_resources.structs_resource.__wrapped__()
             self.assertEqual(len(structs_res["structs"]), api_resources._MAX_RESOURCE_STRUCTS)
-            self.assertEqual(structs_res["total"], 500)
+            self.assertEqual(structs_res["total"], api_resources._MAX_RESOURCE_STRUCTS + 1)
+            self.assertGreaterEqual(structs_res["total"], len(structs_res["structs"]))
+            self.assertFalse(structs_res["total_is_exact"])
             self.assertTrue(structs_res["truncated"])
             self.assertEqual(structs_res["limit"], api_resources._MAX_RESOURCE_STRUCTS)
             self.assertLess(len(json.dumps(structs_res)), 50000)
+
+            # Non-truncated structs_resource reports exact total
+            stubs["ida_typeinf"].get_ordinal_limit = lambda *_args: 6  # 5 structs
+            small_structs = api_resources.structs_resource.__wrapped__()
+            self.assertEqual(len(small_structs["structs"]), 5)
+            self.assertEqual(small_structs["total"], 5)
+            self.assertTrue(small_structs["total_is_exact"])
+            self.assertFalse(small_structs["truncated"])
 
     def test_survey_binary_stays_under_50000_chars_on_2000_imports_and_250_entrypoints(self):
         with _mocked_ida_env() as stubs:

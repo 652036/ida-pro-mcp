@@ -14,6 +14,7 @@ Compatibility notes:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Callable, cast
 
 import idaapi
@@ -169,6 +170,33 @@ def get_ordinal_limit(til: ida_typeinf.til_t | None = None) -> int:
         if til is not None
         else ida_typeinf.get_ordinal_qty()
     )
+
+
+def iter_numbered_type_names(
+    til: ida_typeinf.til_t | None = None,
+) -> Iterator[tuple[int, str]]:
+    """Yield (ordinal, name) for numbered local types without unnecessary tinfo_t allocations."""
+    limit = get_ordinal_limit(til)
+    effective_til = (
+        til
+        if til is not None
+        else (ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None)
+    )
+    get_numbered_name = getattr(ida_typeinf, "get_numbered_type_name", None)
+    if callable(get_numbered_name):
+        for ordinal in range(1, limit):
+            name = get_numbered_name(effective_til, ordinal)
+            if name:
+                yield ordinal, name
+        return
+
+    for ordinal in range(1, limit):
+        tif = ida_typeinf.tinfo_t()
+        if not tif.get_numbered_type(effective_til, ordinal):
+            continue
+        name = tif.get_type_name()
+        if name:
+            yield ordinal, name
 
 
 # ============================================================================

@@ -482,32 +482,32 @@ def search_structs(
 ) -> list[SearchStructResult]:
     """Search local structs/unions by name pattern."""
     results = []
-    limit = compat.get_ordinal_limit()
     filter_lower = filter.lower()
+    til = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
 
-    for ordinal in range(1, limit):
+    for ordinal, type_name in compat.iter_numbered_type_names():
+        if filter_lower not in type_name.lower():
+            continue
         tif = ida_typeinf.tinfo_t()
-        if tif.get_numbered_type(None, ordinal):
-            type_name: str = tif.get_type_name()
-            if type_name and filter_lower in type_name.lower():
-                if tif.is_udt():
-                    udt_data = ida_typeinf.udt_type_data_t()
-                    if tif.get_udt_details(udt_data):
-                        cardinality = udt_data.size()
-                        is_union = udt_data.is_union
-                    else:
-                        cardinality = 0
-                        is_union = False
+        if not tif.get_numbered_type(til, ordinal) or not tif.is_udt():
+            continue
+        udt_data = ida_typeinf.udt_type_data_t()
+        if tif.get_udt_details(udt_data):
+            cardinality = udt_data.size()
+            is_union = udt_data.is_union
+        else:
+            cardinality = 0
+            is_union = False
 
-                    results.append(
-                        {
-                            "name": type_name,
-                            "size": tif.get_size(),
-                            "cardinality": cardinality,
-                            "is_union": is_union,
-                            "ordinal": ordinal,
-                        }
-                    )
+        results.append(
+            {
+                "name": type_name,
+                "size": tif.get_size(),
+                "cardinality": cardinality,
+                "is_union": is_union,
+                "ordinal": ordinal,
+            }
+        )
 
     return results
 
@@ -578,22 +578,7 @@ def type_query(
 
     # Scan lightweight (ordinal, name) entries once per call without allocating tinfo_t.
     til = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
-    limit = compat.get_ordinal_limit()
-    get_numbered_name = getattr(ida_typeinf, "get_numbered_type_name", None)
-    ordinal_names: list[tuple[int, str]] = []
-    if callable(get_numbered_name):
-        for ordinal in range(1, limit):
-            name = get_numbered_name(til, ordinal)
-            if name:
-                ordinal_names.append((ordinal, name))
-    else:
-        for ordinal in range(1, limit):
-            tif = ida_typeinf.tinfo_t()
-            if not tif.get_numbered_type(til, ordinal):
-                continue
-            name = tif.get_type_name()
-            if name:
-                ordinal_names.append((ordinal, name))
+    ordinal_names: list[tuple[int, str]] = list(compat.iter_numbered_type_names())
 
     def _hydrate_row(
         ordinal: int,

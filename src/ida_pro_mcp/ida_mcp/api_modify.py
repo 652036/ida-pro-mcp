@@ -190,10 +190,13 @@ def set_comments(
             return
         cf, item_indices = pending
         try:
-            cf.refresh_func_ctext()
+            if cf is not None:
+                cf.refresh_func_ctext()
+            else:
+                refresh_decompiler_ctext(entry_ea)
         except Exception as exc:
             refresh_err = (
-                f"Failed to refresh decompiler view for {hex(cf.entry_ea)}: {exc}"
+                f"Failed to refresh decompiler view for {hex(entry_ea)}: {exc}"
             )
             for idx in item_indices:
                 results[idx]["refresh_error"] = refresh_err
@@ -221,6 +224,17 @@ def set_comments(
                 continue
 
             func = idaapi.get_func(ea)
+            if func is not None and ea == func.start_ea:
+                idc.set_func_cmt(ea, comment, True)
+                idx = len(results)
+                results.append({"addr": addr_str})
+                entry = pending_refresh.get(ea)
+                if entry is None:
+                    pending_refresh[ea] = (None, [idx])
+                else:
+                    entry[1].append(idx)
+                continue
+
             cache_key = func.start_ea if func else None
             mapped_entry = (
                 func_entry_map.get(cache_key) if cache_key is not None else None

@@ -744,10 +744,7 @@ def _scan_function_items(
                 "name": ida_funcs.get_func_name(callee_start) or "<unnamed>",
             }
 
-        for xref in idautils.XrefsFrom(item_ea, 0):
-            if xref.iscode:
-                continue
-            target_ea = xref.to
+        for target_ea in idautils.DataRefsFrom(item_ea):
             if target_ea in seen_string_targets:
                 cached = seen_string_targets[target_ea]
                 if cached is not None:
@@ -2714,7 +2711,7 @@ def callgraph(
                 for item_ea in idautils.FuncItems(f.start_ea):
                     if truncated:
                         break
-                    for xref in idautils.XrefsFrom(item_ea, 0):
+                    for xref in idautils.XrefsFrom(item_ea, ida_xref.XREF_FAR):
                         if not xref.iscode or xref.type not in (ida_xref.fl_CN, ida_xref.fl_CF):
                             continue
                         if truncated:

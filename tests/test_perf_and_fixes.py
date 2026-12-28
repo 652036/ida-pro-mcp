@@ -102,6 +102,8 @@ def _make_ida_stubs(overrides: dict[str, types.ModuleType] | None = None) -> dic
     stubs["ida_typeinf"].til_t = type("til_t", (), {})
     stubs["ida_typeinf"].udm_t = type("udm_t", (), {})
     stubs["ida_xref"].xrefblk_t = type("xrefblk_t", (), {})
+    stubs["ida_xref"].XREF_FAR = 1
+    stubs["idautils"].DataRefsFrom = lambda _ea: ()
     stubs["idaapi"].NN_call = 16
     stubs["idaapi"].NN_callfi = 17
     stubs["idaapi"].NN_callni = 18
@@ -996,10 +998,10 @@ class UtilsAndPythonTests(unittest.TestCase):
 
             stubs["ida_nalt"].get_str_type = fake_str_type
             stubs["idc"].get_strlit_contents = fake_str_content
-            stubs["idautils"].XrefsFrom = lambda _ea, _f=0: [
-                types.SimpleNamespace(iscode=False, to=0x5000),
-                types.SimpleNamespace(iscode=False, to=0x6000),
-            ]
+            stubs["idautils"].DataRefsFrom = lambda _ea: [0x5000, 0x6000]
+            stubs["idautils"].XrefsFrom = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("extract_function_strings should use DataRefsFrom, not XrefsFrom")
+            )
 
             utils = importlib.import_module("ida_pro_mcp.ida_mcp.utils")
 
@@ -1189,9 +1191,17 @@ class ModifyBatchAndRefreshTests(unittest.TestCase):
                 decompile_calls += 1
                 return cfuncs[0x1000 if ea < 0x2000 else 0x2000]
 
-            api_modify.decompile_checked = fake_decompile_checked
+            lazy_refresh_calls: list[int] = []
 
-            # Batch of 3 comments: two on 0x1000 (entry + body), one on 0x2000 (refresh throws)
+            def fake_refresh_ctext(fn_addr: int):
+                lazy_refresh_calls.append(fn_addr)
+                if fn_addr == 0x2000:
+                    raise RuntimeError("refresh exploded")
+
+            api_modify.decompile_checked = fake_decompile_checked
+            api_modify.refresh_decompiler_ctext = fake_refresh_ctext
+
+            # Batch of 3 comments: two on 0x1000 (entry + body), one on 0x2000 (entry; refresh throws)
             res = api_modify.set_comments.__wrapped__(
                 [
                     {"addr": "0x1000", "comment": "func1 cmt"},
@@ -1209,13 +1219,14 @@ class ModifyBatchAndRefreshTests(unittest.TestCase):
             self.assertEqual(res[1], {"addr": "0x1004"})
             self.assertNotIn("error", res[2])
             self.assertIn("refresh exploded", res[2]["refresh_error"])
-            # init_hexrays cached once, decompile cached once per function, eamap once.
+            # init_hexrays cached once; only 0x1004 (body comment) decompiled; eamap once.
             self.assertEqual(init_calls, 1)
-            self.assertEqual(decompile_calls, 2)
+            self.assertEqual(decompile_calls, 1)
             self.assertEqual(eamap_calls, 1)
-            # 0x1000 refreshed once (during 0x1004, clearing duplicate pending refresh)
+            # 0x1000 refreshed once via body comment (clearing pending lazy refresh),
+            # while 0x2000 flushed via lazy refresh_decompiler_ctext without decompile.
             self.assertEqual(refresh_calls.count(0x1000), 1)
-            self.assertEqual(refresh_calls.count(0x2000), 1)
+            self.assertEqual(lazy_refresh_calls, [0x2000])
 
             # Body comment refresh failure must report placement error (cannot verify orphan).
             res_body_fail = api_modify.set_comments.__wrapped__(
@@ -1223,23 +1234,25 @@ class ModifyBatchAndRefreshTests(unittest.TestCase):
             )
             self.assertIn("error", res_body_fail[0])
 
-            # Commenting across > _COMMENT_CFUNC_CACHE_MAX distinct functions flushes evicted refreshes.
+            # Commenting across > _COMMENT_CFUNC_CACHE_MAX distinct function entries flushes
+            # all pending refreshes via refresh_decompiler_ctext with zero decompile calls.
             seen_distinct_refresh: list[int] = []
+            distinct_decompile_calls = 0
             distinct_eas = [0x10000 + i * 0x10 for i in range(10)]
             stubs["idaapi"].get_func = lambda ea: types.SimpleNamespace(start_ea=ea)
 
-            class SmallCfunc:
-                def __init__(self, entry_ea: int):
-                    self.entry_ea = entry_ea
+            def fail_if_decompiled(_ea):
+                nonlocal distinct_decompile_calls
+                distinct_decompile_calls += 1
+                raise AssertionError("Function-entry comments should not call decompile_checked")
 
-                def refresh_func_ctext(self):
-                    seen_distinct_refresh.append(self.entry_ea)
-
-            api_modify.decompile_checked = lambda ea: SmallCfunc(ea)
+            api_modify.decompile_checked = fail_if_decompiled
+            api_modify.refresh_decompiler_ctext = lambda ea: seen_distinct_refresh.append(ea)
             many_res = api_modify.set_comments.__wrapped__(
                 [{"addr": hex(ea), "comment": f"c_{i}"} for i, ea in enumerate(distinct_eas)]
             )
             self.assertEqual(len(many_res), 10)
+            self.assertEqual(distinct_decompile_calls, 0)
             self.assertEqual(seen_distinct_refresh, distinct_eas)
 
     def test_rename_batches_dirtree_and_dedupes_refresh(self):
@@ -1991,8 +2004,9 @@ class RedundantPassAndPaginationTests(unittest.TestCase):
             stubs["idautils"].FuncItems = fake_func_items
             stubs["idautils"].CodeRefsFrom = lambda ea, _f=0: [0x1100] if ea % 0x100 == 4 else []
             stubs["idautils"].CodeRefsTo = lambda _ea, _f=0: []
-            stubs["idautils"].XrefsFrom = lambda ea, _f=0: (
-                [types.SimpleNamespace(iscode=False, to=0x9000)] if ea % 0x100 == 8 else []
+            stubs["idautils"].DataRefsFrom = lambda ea: [0x9000] if ea % 0x100 == 8 else []
+            stubs["idautils"].XrefsFrom = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("_scan_function_items should use DataRefsFrom, not XrefsFrom")
             )
             stubs["idaapi"].get_func = fake_get_func
             stubs["idaapi"].FlowChart = lambda _fn: [object(), object()]
@@ -2661,20 +2675,12 @@ class StreamingPaginationAndFusedScanTests(unittest.TestCase):
                 insn.ops = [types.SimpleNamespace(type=stubs["idaapi"].o_imm, value=0xCAFEBABE)]
                 return 4
 
-            def fake_xrefs_from(ea, _flags=0):
+            def fake_data_refs_from(ea):
                 nonlocal xref_calls
                 xref_calls += 1
-                if ea in (0x1000, 0x1004):
+                if ea in (0x1000, 0x1004, 0x2000):
                     # Both instructions reference the SAME string 0x6000 and SAME global 0x7000
-                    return [
-                        types.SimpleNamespace(to=0x6000, iscode=False),
-                        types.SimpleNamespace(to=0x7000, iscode=False),
-                    ]
-                if ea == 0x2000:
-                    return [
-                        types.SimpleNamespace(to=0x6000, iscode=False),
-                        types.SimpleNamespace(to=0x7000, iscode=False),
-                    ]
+                    return [0x6000, 0x7000]
                 return []
 
             def fake_get_func(ea):
@@ -2689,7 +2695,15 @@ class StreamingPaginationAndFusedScanTests(unittest.TestCase):
                 is_loaded_calls += 1
                 return ea in (0x6000, 0x7000)
 
+            xrefs_from_calls = 0
+
+            def fake_xrefs_from(_ea, _flags=0):
+                nonlocal xrefs_from_calls
+                xrefs_from_calls += 1
+                return []
+
             stubs["idautils"].FuncItems = fake_func_items
+            stubs["idautils"].DataRefsFrom = fake_data_refs_from
             stubs["idautils"].XrefsFrom = fake_xrefs_from
             stubs["idautils"].XrefsTo = lambda _ea, _f=0: []
             stubs["idautils"].CodeRefsTo = lambda _ea, _f=0: []
@@ -2731,6 +2745,7 @@ class StreamingPaginationAndFusedScanTests(unittest.TestCase):
             self.assertEqual(func_items_calls, 1)
             self.assertEqual(decode_calls, 3)
             self.assertEqual(xref_calls, 3)
+            self.assertEqual(xrefs_from_calls, 0)
             # Duplicate targets 0x6000 & 0x7000 only probed once each for globals
             self.assertEqual(is_loaded_calls, 2)
             self.assertEqual(len(res["callees"]), 1)
@@ -3012,6 +3027,164 @@ class StreamingPaginationAndFusedScanTests(unittest.TestCase):
             expected_strs = sorted(api_core._strings_cache, key=lambda t: len(t[1]), reverse=True)[2:7]
             self.assertEqual([r["addr"] for r in eq_str["data"]], [hex(t[0]) for t in expected_strs])
             self.assertEqual(eq_str["total"], total_funcs)
+
+
+class LazyDecompilerRefreshAndXrefScannerTests(unittest.TestCase):
+    def test_lazy_mark_cfunc_dirty_headless_rename_entry_comments_and_open_widget(self):
+        with _mocked_ida_env() as stubs:
+            decompile_func_calls = 0
+            dirty_eas: list[int] = []
+            refresh_view_args: list[bool] = []
+            refresh_ctext_calls = 0
+
+            def fail_decompile_func(*_args, **_kwargs):
+                nonlocal decompile_func_calls
+                decompile_func_calls += 1
+                raise AssertionError("decompile_func must not be called by refresh_decompiler_ctext")
+
+            stubs["ida_hexrays"].init_hexrays_plugin = lambda: True
+            stubs["ida_hexrays"].decompile_func = fail_decompile_func
+            stubs["ida_hexrays"].mark_cfunc_dirty = lambda ea: dirty_eas.append(ea)
+            stubs["ida_hexrays"].rename_lvar = lambda _ea, _old, _new: True
+            # Headless idalib mode: get_current_widget returns None
+            stubs["ida_kernwin"].get_current_widget = lambda: None
+            stubs["ida_hexrays"].get_widget_vdui = lambda _w: None
+
+            stubs["idaapi"].get_func = lambda ea: types.SimpleNamespace(start_ea=ea & ~0xF)
+            stubs["idaapi"].get_name = lambda ea: f"sub_{ea:x}"
+            stubs["idaapi"].get_flags = lambda _ea: 0
+            stubs["idaapi"].is_loaded = lambda _ea: True
+            stubs["ida_bytes"].get_full_flags = lambda _ea: 0
+            stubs["ida_name"].is_uname = lambda _name: False
+            stubs["idaapi"].get_name_ea = lambda _bad, _n: stubs["idaapi"].BADADDR
+            stubs["idaapi"].set_name = lambda _ea, _name, _flags=0: True
+            stubs["idaapi"].SN_CHECK = 0
+            stubs["idaapi"].set_cmt = lambda _ea, _cmt, _rpt: True
+            stubs["idc"].set_func_cmt = lambda _ea, _cmt, _rpt: True
+            stubs["ida_dirtree"].get_std_dirtree = lambda _kind: None
+
+            utils = importlib.import_module("ida_pro_mcp.ida_mcp.utils")
+            api_modify = importlib.import_module("ida_pro_mcp.ida_mcp.api_modify")
+            api_modify.parse_address = lambda s: int(s, 0)
+
+            # 1. Headless batch rename calls mark_cfunc_dirty and zero decompile_func
+            out = api_modify.rename.__wrapped__(
+                {
+                    "func": [
+                        {"addr": "0x1000", "name": "alpha"},
+                        {"addr": "0x2000", "name": "beta"},
+                    ],
+                    "local": [{"func_addr": "0x1000", "old": "v1", "new": "x1"}],
+                }
+            )
+            self.assertEqual(out["summary"]["ok"], 3)
+            self.assertEqual(decompile_func_calls, 0)
+            self.assertEqual(dirty_eas, [0x1000, 0x2000])
+
+            # 2. Function-entry comments call zero decompile_checked and mark dirty
+            dirty_eas.clear()
+            decompile_calls = 0
+
+            def fail_decompile_checked(_ea):
+                nonlocal decompile_calls
+                decompile_calls += 1
+                raise AssertionError("Function-entry comment should not decompile")
+
+            api_modify.decompile_checked = fail_decompile_checked
+            cmt_res = api_modify.set_comments.__wrapped__(
+                [
+                    {"addr": "0x1000", "comment": "entry 1"},
+                    {"addr": "0x2000", "comment": "entry 2"},
+                ]
+            )
+            self.assertEqual(cmt_res, [{"addr": "0x1000"}, {"addr": "0x2000"}])
+            self.assertEqual(decompile_calls, 0)
+            self.assertEqual(dirty_eas, [0x1000, 0x2000])
+
+            # 3. Open matching pseudocode widget triggers refresh_view(True)
+            dirty_eas.clear()
+            fake_widget = object()
+            fake_vu = types.SimpleNamespace(
+                cfunc=types.SimpleNamespace(entry_ea=0x1000),
+                refresh_view=lambda force: refresh_view_args.append(force),
+            )
+            stubs["ida_kernwin"].get_current_widget = lambda: fake_widget
+            stubs["ida_hexrays"].get_widget_vdui = lambda w: fake_vu if w is fake_widget else None
+
+            utils.refresh_decompiler_ctext(0x1000)
+            self.assertEqual(dirty_eas, [0x1000])
+            self.assertEqual(refresh_view_args, [True])
+
+            # 4. Open widget for a different function or cfunc=None does not refresh view
+            refresh_view_args.clear()
+            utils.refresh_decompiler_ctext(0x2000)
+            self.assertEqual(refresh_view_args, [])
+            fake_vu.cfunc = None
+            utils.refresh_decompiler_ctext(0x1000)
+            self.assertEqual(refresh_view_args, [])
+
+            # 5. Fallback to refresh_ctext() when refresh_view is unavailable
+            def on_refresh_ctext():
+                nonlocal refresh_ctext_calls
+                refresh_ctext_calls += 1
+
+            fake_vu_ctext = types.SimpleNamespace(
+                cfunc=types.SimpleNamespace(entry_ea=0x1000),
+                refresh_ctext=on_refresh_ctext,
+            )
+            stubs["ida_hexrays"].get_widget_vdui = lambda _w: fake_vu_ctext
+            utils.refresh_decompiler_ctext(0x1000)
+            self.assertEqual(refresh_ctext_calls, 1)
+
+            # 6. Errors from mark_cfunc_dirty propagate into refresh_error
+            stubs["ida_hexrays"].mark_cfunc_dirty = lambda _ea: (_ for _ in ()).throw(
+                RuntimeError("dirty failed")
+            )
+            err_res = api_modify.set_comments.__wrapped__([{"addr": "0x1000", "comment": "x"}])
+            self.assertIn("dirty failed", err_res[0]["refresh_error"])
+
+    def test_callgraph_uses_xref_far_and_preserves_leaf_edges_at_max_depth(self):
+        with _mocked_ida_env() as stubs:
+            xref_flags_seen: list[int] = []
+            stubs["ida_xref"].XREF_FAR = 1
+            stubs["ida_xref"].fl_CN = 17
+            stubs["ida_xref"].fl_CF = 16
+
+            funcs = {
+                0x1000: types.SimpleNamespace(start_ea=0x1000, end_ea=0x1010),
+                0x2000: types.SimpleNamespace(start_ea=0x2000, end_ea=0x2010),
+                0x3000: types.SimpleNamespace(start_ea=0x3000, end_ea=0x3010),
+            }
+            stubs["idaapi"].get_func = lambda ea: funcs.get(ea)
+            stubs["ida_funcs"].get_func_name = lambda ea: f"fn_{ea:x}"
+            stubs["idautils"].FuncItems = lambda start_ea: [start_ea]
+
+            def fake_xrefs_from(item_ea, flags=0):
+                xref_flags_seen.append(flags)
+                if item_ea == 0x1000:
+                    return [
+                        types.SimpleNamespace(iscode=True, type=17, to=0x2000),
+                        types.SimpleNamespace(iscode=False, type=1, to=0x9000),
+                    ]
+                if item_ea == 0x2000:
+                    return [types.SimpleNamespace(iscode=True, type=16, to=0x3000)]
+                return []
+
+            stubs["idautils"].XrefsFrom = fake_xrefs_from
+
+            api_analysis = importlib.import_module("ida_pro_mcp.ida_mcp.api_analysis")
+            api_analysis.parse_address = lambda s: int(s, 0)
+
+            res = api_analysis.callgraph.__wrapped__("0x1000", max_depth=1)[0]
+            # Every callgraph XrefsFrom call must pass ida_xref.XREF_FAR
+            self.assertTrue(xref_flags_seen)
+            self.assertTrue(all(f == stubs["ida_xref"].XREF_FAR for f in xref_flags_seen))
+            # Nodes at depth 0 and 1 are included; edge from depth 1 -> 0x3000 is preserved
+            self.assertEqual([n["addr"] for n in res["nodes"]], ["0x1000", "0x2000"])
+            self.assertEqual(
+                [(e["from"], e["to"]) for e in res["edges"]],
+                [("0x1000", "0x2000"), ("0x2000", "0x3000")],
+            )
 
 
 if __name__ == "__main__":
