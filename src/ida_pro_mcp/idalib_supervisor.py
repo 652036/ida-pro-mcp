@@ -111,6 +111,7 @@ WORKER_SCHEMA_TIMEOUT_SEC = _env_float("IDA_MCP_SCHEMA_WORKER_TIMEOUT", 5.0)
 
 _OUTPUT_PATH_RE = re.compile(r"^/output/([a-f0-9-]+)\.(\w+)$")
 _OUTPUT_OWNER_CACHE_MAX = 512
+_INTERNAL_WORKER_PROTOCOL_VERSION = "2025-06-18"
 _PROXY_SKIP_RESPONSE_HEADERS = frozenset(
     {
         "transfer-encoding",
@@ -311,6 +312,7 @@ class IdalibSupervisor:
         self._shutdown_gen: int = 0
         self._output_owners: OrderedDict[str, str] = OrderedDict()
         self._spawn_ready_timeout = thread_local()
+        self._worker_protocol_override = thread_local()
 
     def _acquire_worker_conn(
         self, host: str, port: int, timeout: float | None
@@ -657,14 +659,21 @@ class IdalibSupervisor:
             return f"/mcp?ext={','.join(enabled)}"
         return "/mcp"
 
-    def _worker_request_headers(self) -> dict[str, str]:
+    def _worker_request_headers(
+        self,
+        *,
+        protocol_version: str | None = None,
+    ) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
             "Connection": "keep-alive",
         }
-        proto_version = getattr(self.mcp._protocol_version, "data", None) or getattr(
-            self.mcp, "_stdio_protocol_version", None
+        proto_version = (
+            protocol_version
+            or getattr(self._worker_protocol_override, "value", None)
+            or getattr(self.mcp._protocol_version, "data", None)
+            or getattr(self.mcp, "_stdio_protocol_version", None)
         )
         if proto_version:
             headers["Mcp-Protocol-Version"] = proto_version
@@ -863,16 +872,21 @@ class IdalibSupervisor:
         *,
         timeout: float | None = None,
     ) -> Any:
-        response = self._worker_rpc(
-            worker,
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments or {}},
-            },
-            timeout=timeout,
-        )
+        prev_proto = getattr(self._worker_protocol_override, "value", None)
+        self._worker_protocol_override.value = _INTERNAL_WORKER_PROTOCOL_VERSION
+        try:
+            response = self._worker_rpc(
+                worker,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments or {}},
+                },
+                timeout=timeout,
+            )
+        finally:
+            self._worker_protocol_override.value = prev_proto
         if "error" in response:
             raise RuntimeError(response["error"].get("message", "Unknown worker error"))
         result = response.get("result", {})
@@ -880,7 +894,17 @@ class IdalibSupervisor:
             content = result.get("content") or []
             message = content[0].get("text", "Unknown worker tool error") if content else "Unknown worker tool error"
             raise RuntimeError(message)
-        return result.get("structuredContent")
+        if "structuredContent" in result and result["structuredContent"] is not None:
+            return result["structuredContent"]
+        content = result.get("content") or []
+        if content and isinstance(content[0], dict):
+            text = content[0].get("text")
+            if isinstance(text, str):
+                try:
+                    return json.loads(text)
+                except Exception:
+                    return text
+        return None
 
     # ------------------------------------------------------------------
     # Session management

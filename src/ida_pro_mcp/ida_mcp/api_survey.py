@@ -307,12 +307,13 @@ def _build_interesting_functions(func_eas: list[int], truncated: bool) -> list[d
     # Top 15 with classification hints.
     top = candidates[:15]
 
+    xref_far_flag = getattr(idaapi, "XREF_FAR", 2)
     result = []
     for xref_count, ea, name, size, _flags in top:
         func = idaapi.get_func(ea)
         callee_count = 0
         for item_ea in idautils.FuncItems(ea):
-            for xref in idautils.XrefsFrom(item_ea, 0):
+            for xref in idautils.XrefsFrom(item_ea, xref_far_flag):
                 if xref.type in (idaapi.fl_CF, idaapi.fl_CN):
                     callee_count += 1
 
@@ -383,32 +384,29 @@ def _build_call_graph_summary(func_eas: list[int]) -> dict:
     import idaapi
     import idautils
 
-    total_edges = 0
+    analyzed_set = set(func_eas)
+    callee_counts: dict[int, int] = {}
     root_functions: list[str] = []
-    leaf_count = 0
+    call_xref_types = (idaapi.fl_CF, idaapi.fl_CN)
 
     for ea in func_eas:
         has_callers = False
-        has_callees = False
 
-        # Check incoming xrefs (callers)
+        # Check incoming xrefs (callers) and attribute call edges to analyzed callers.
         for xref in idautils.XrefsTo(ea, 0):
-            if xref.type in (idaapi.fl_CF, idaapi.fl_CN):
+            if xref.type in call_xref_types:
                 has_callers = True
-                break
-
-        # Check outgoing code refs (callees)
-        for item_ea in idautils.FuncItems(ea):
-            for xref in idautils.XrefsFrom(item_ea, 0):
-                if xref.type in (idaapi.fl_CF, idaapi.fl_CN):
-                    total_edges += 1
-                    has_callees = True
+                caller_func = idaapi.get_func(xref.frm)
+                if caller_func is not None and caller_func.start_ea in analyzed_set:
+                    caller_ea = caller_func.start_ea
+                    callee_counts[caller_ea] = callee_counts.get(caller_ea, 0) + 1
 
         if not has_callers:
             name = idaapi.get_name(ea) or hex(ea)
             root_functions.append(name)
-        if not has_callees:
-            leaf_count += 1
+
+    total_edges = sum(callee_counts.values())
+    leaf_count = sum(1 for ea in func_eas if callee_counts.get(ea, 0) == 0)
 
     return {
         "total_edges": total_edges,
@@ -435,10 +433,11 @@ def _analyze_functions(
     library = 0
     unnamed = 0
 
-    candidates: list[tuple[int, int, object, str, int, int]] = []
-    total_edges = 0
+    candidates: list[tuple[int, int, object, str, int]] = []
     root_functions: list[str] = []
-    leaf_count = 0
+    analyzed_eas = all_func_eas[:_MAX_FUNC_ITER] if not minimal else []
+    analyzed_set = set(analyzed_eas) if not minimal else set()
+    callee_counts: dict[int, int] = {}
     call_xref_types = (idaapi.fl_CF, idaapi.fl_CN) if not minimal else ()
 
     for idx, ea in enumerate(all_func_eas):
@@ -460,31 +459,20 @@ def _analyze_functions(
 
         has_callers = False
         xref_count = 0
-        if is_interesting:
-            for xref in idautils.XrefsTo(ea, 0):
-                xref_count += 1
-                if not has_callers and xref.type in call_xref_types:
-                    has_callers = True
-        else:
-            for xref in idautils.XrefsTo(ea, 0):
-                if xref.type in call_xref_types:
-                    has_callers = True
-                    break
+        for xref in idautils.XrefsTo(ea, 0):
+            xref_count += 1
+            if xref.type in call_xref_types:
+                has_callers = True
+                caller_func = idaapi.get_func(xref.frm)
+                if caller_func is not None and caller_func.start_ea in analyzed_set:
+                    caller_ea = caller_func.start_ea
+                    callee_counts[caller_ea] = callee_counts.get(caller_ea, 0) + 1
 
-        callee_count = 0
-        for item_ea in idautils.FuncItems(ea):
-            for xref in idautils.XrefsFrom(item_ea, 0):
-                if xref.type in call_xref_types:
-                    callee_count += 1
-
-        total_edges += callee_count
         if not has_callers and len(root_functions) < 100:
             root_functions.append(name or hex(ea))
-        if callee_count == 0:
-            leaf_count += 1
 
         if is_interesting:
-            candidates.append((xref_count, ea, func, name, func.size(), callee_count))
+            candidates.append((xref_count, ea, func, name, func.size()))
 
     statistics = {
         "total_functions": total,
@@ -498,18 +486,28 @@ def _analyze_functions(
     if minimal:
         return statistics, None, None
 
+    total_edges = sum(callee_counts.values())
+    leaf_count = sum(1 for ea in analyzed_eas if callee_counts.get(ea, 0) == 0)
+
     candidates.sort(key=lambda t: t[0], reverse=True)
-    interesting_functions = [
-        {
-            "addr": hex(ea),
-            "name": name,
-            "size": size,
-            "xref_count": xref_count,
-            "callee_count": callee_count,
-            "type": _classify_func(ea, func, name, callee_count),
-        }
-        for xref_count, ea, func, name, size, callee_count in candidates[:15]
-    ]
+    xref_far_flag = getattr(idaapi, "XREF_FAR", 2)
+    interesting_functions = []
+    for xref_count, ea, func, name, size in candidates[:15]:
+        callee_count = 0
+        for item_ea in idautils.FuncItems(ea):
+            for xref in idautils.XrefsFrom(item_ea, xref_far_flag):
+                if xref.type in call_xref_types:
+                    callee_count += 1
+        interesting_functions.append(
+            {
+                "addr": hex(ea),
+                "name": name,
+                "size": size,
+                "xref_count": xref_count,
+                "callee_count": callee_count,
+                "type": _classify_func(ea, func, name, callee_count),
+            }
+        )
 
     call_graph_summary = {
         "total_edges": total_edges,

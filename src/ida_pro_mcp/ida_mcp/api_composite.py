@@ -303,7 +303,10 @@ def analyze_function(
     except IDAError as exc:
         return ToolErrorResult({"addr": addr, "error": str(exc)})
 
-    return _analyze_function_internal(ea, include_asm=include_asm)
+    result = _analyze_function_internal(ea, include_asm=include_asm)
+    if result.get("error"):
+        return ToolErrorResult(result)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -634,11 +637,14 @@ def trace_data_flow(
         if depth >= max_depth:
             continue
 
-        # Follow xrefs in the requested direction.
+        if len(edges) >= _MAX_TRACE_EDGES:
+            continue
+
+        # Follow xrefs in the requested direction lazily.
         if direction == "forward":
-            xrefs = list(idautils.XrefsFrom(ea, 0))
+            xrefs = idautils.XrefsFrom(ea, 0)
         else:
-            xrefs = list(idautils.XrefsTo(ea, 0))
+            xrefs = idautils.XrefsTo(ea, 0)
 
         for xref in xrefs:
             if len(edges) >= _MAX_TRACE_EDGES:

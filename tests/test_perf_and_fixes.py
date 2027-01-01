@@ -102,6 +102,8 @@ def _make_ida_stubs(overrides: dict[str, types.ModuleType] | None = None) -> dic
     stubs["ida_typeinf"].til_t = type("til_t", (), {})
     stubs["ida_typeinf"].udm_t = type("udm_t", (), {})
     stubs["ida_xref"].xrefblk_t = type("xrefblk_t", (), {})
+    stubs["ida_xref"].XREF_FAR = 1
+    stubs["idautils"].DataRefsFrom = lambda _ea: ()
     stubs["idaapi"].NN_call = 16
     stubs["idaapi"].NN_callfi = 17
     stubs["idaapi"].NN_callni = 18
@@ -996,10 +998,10 @@ class UtilsAndPythonTests(unittest.TestCase):
 
             stubs["ida_nalt"].get_str_type = fake_str_type
             stubs["idc"].get_strlit_contents = fake_str_content
-            stubs["idautils"].XrefsFrom = lambda _ea, _f=0: [
-                types.SimpleNamespace(iscode=False, to=0x5000),
-                types.SimpleNamespace(iscode=False, to=0x6000),
-            ]
+            stubs["idautils"].DataRefsFrom = lambda _ea: [0x5000, 0x6000]
+            stubs["idautils"].XrefsFrom = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("extract_function_strings should use DataRefsFrom, not XrefsFrom")
+            )
 
             utils = importlib.import_module("ida_pro_mcp.ida_mcp.utils")
 
@@ -1189,9 +1191,17 @@ class ModifyBatchAndRefreshTests(unittest.TestCase):
                 decompile_calls += 1
                 return cfuncs[0x1000 if ea < 0x2000 else 0x2000]
 
-            api_modify.decompile_checked = fake_decompile_checked
+            lazy_refresh_calls: list[int] = []
 
-            # Batch of 3 comments: two on 0x1000 (entry + body), one on 0x2000 (refresh throws)
+            def fake_refresh_ctext(fn_addr: int):
+                lazy_refresh_calls.append(fn_addr)
+                if fn_addr == 0x2000:
+                    raise RuntimeError("refresh exploded")
+
+            api_modify.decompile_checked = fake_decompile_checked
+            api_modify.refresh_decompiler_ctext = fake_refresh_ctext
+
+            # Batch of 3 comments: two on 0x1000 (entry + body), one on 0x2000 (entry; refresh throws)
             res = api_modify.set_comments.__wrapped__(
                 [
                     {"addr": "0x1000", "comment": "func1 cmt"},
@@ -1209,13 +1219,14 @@ class ModifyBatchAndRefreshTests(unittest.TestCase):
             self.assertEqual(res[1], {"addr": "0x1004"})
             self.assertNotIn("error", res[2])
             self.assertIn("refresh exploded", res[2]["refresh_error"])
-            # init_hexrays cached once, decompile cached once per function, eamap once.
+            # init_hexrays cached once; only 0x1004 (body comment) decompiled; eamap once.
             self.assertEqual(init_calls, 1)
-            self.assertEqual(decompile_calls, 2)
+            self.assertEqual(decompile_calls, 1)
             self.assertEqual(eamap_calls, 1)
-            # 0x1000 refreshed once (during 0x1004, clearing duplicate pending refresh)
+            # 0x1000 refreshed once via body comment (clearing pending lazy refresh),
+            # while 0x2000 flushed via lazy refresh_decompiler_ctext without decompile.
             self.assertEqual(refresh_calls.count(0x1000), 1)
-            self.assertEqual(refresh_calls.count(0x2000), 1)
+            self.assertEqual(lazy_refresh_calls, [0x2000])
 
             # Body comment refresh failure must report placement error (cannot verify orphan).
             res_body_fail = api_modify.set_comments.__wrapped__(
@@ -1223,23 +1234,25 @@ class ModifyBatchAndRefreshTests(unittest.TestCase):
             )
             self.assertIn("error", res_body_fail[0])
 
-            # Commenting across > _COMMENT_CFUNC_CACHE_MAX distinct functions flushes evicted refreshes.
+            # Commenting across > _COMMENT_CFUNC_CACHE_MAX distinct function entries flushes
+            # all pending refreshes via refresh_decompiler_ctext with zero decompile calls.
             seen_distinct_refresh: list[int] = []
+            distinct_decompile_calls = 0
             distinct_eas = [0x10000 + i * 0x10 for i in range(10)]
             stubs["idaapi"].get_func = lambda ea: types.SimpleNamespace(start_ea=ea)
 
-            class SmallCfunc:
-                def __init__(self, entry_ea: int):
-                    self.entry_ea = entry_ea
+            def fail_if_decompiled(_ea):
+                nonlocal distinct_decompile_calls
+                distinct_decompile_calls += 1
+                raise AssertionError("Function-entry comments should not call decompile_checked")
 
-                def refresh_func_ctext(self):
-                    seen_distinct_refresh.append(self.entry_ea)
-
-            api_modify.decompile_checked = lambda ea: SmallCfunc(ea)
+            api_modify.decompile_checked = fail_if_decompiled
+            api_modify.refresh_decompiler_ctext = lambda ea: seen_distinct_refresh.append(ea)
             many_res = api_modify.set_comments.__wrapped__(
                 [{"addr": hex(ea), "comment": f"c_{i}"} for i, ea in enumerate(distinct_eas)]
             )
             self.assertEqual(len(many_res), 10)
+            self.assertEqual(distinct_decompile_calls, 0)
             self.assertEqual(seen_distinct_refresh, distinct_eas)
 
     def test_rename_batches_dirtree_and_dedupes_refresh(self):
@@ -1991,8 +2004,9 @@ class RedundantPassAndPaginationTests(unittest.TestCase):
             stubs["idautils"].FuncItems = fake_func_items
             stubs["idautils"].CodeRefsFrom = lambda ea, _f=0: [0x1100] if ea % 0x100 == 4 else []
             stubs["idautils"].CodeRefsTo = lambda _ea, _f=0: []
-            stubs["idautils"].XrefsFrom = lambda ea, _f=0: (
-                [types.SimpleNamespace(iscode=False, to=0x9000)] if ea % 0x100 == 8 else []
+            stubs["idautils"].DataRefsFrom = lambda ea: [0x9000] if ea % 0x100 == 8 else []
+            stubs["idautils"].XrefsFrom = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("_scan_function_items should use DataRefsFrom, not XrefsFrom")
             )
             stubs["idaapi"].get_func = fake_get_func
             stubs["idaapi"].FlowChart = lambda _fn: [object(), object()]
@@ -2061,20 +2075,29 @@ class RedundantPassAndPaginationTests(unittest.TestCase):
             stubs["idautils"].Segments = list
             stubs["idautils"].peutils_t = lambda: types.SimpleNamespace(header=lambda: b"")
 
-            # 8 functions: mix of named, unnamed (sub_), library, thunk, wrapper, leaf, dispatcher, complex.
+            stubs["idaapi"].XREF_FAR = 2
+            # Consistent bidirectional call graph with 8 functions (first 6 analyzed under _MAX_FUNC_ITER=6):
+            # - 0x1000 (main) calls 0x1100, 0x1200, 0x1400
+            # - 0x1100 (sub_1100) calls 0x1300 (FUNC_LIB) and 0x1400
+            # - 0x1200 (helper) calls 0x1100 and 0x1400
+            # - 0x1300 (lib_printf, FUNC_LIB) has incoming call from 0x1100 and from outside-cap 0x1600 + non-func 0x9999
+            # - 0x1400 (thunk_fn) has incoming calls from 0x1000, 0x1100, 0x1200
+            # - 0x1500 (sub_1500) is an isolated root+leaf
+            # - 0x1600, 0x1700 are outside _MAX_FUNC_ITER=6
             specs = {
-                0x1000: ("main", 0x80, 0, [], [0x1100, 0x1200]),
-                0x1100: ("sub_1100", 0x40, 0, [(0x1000, 17), (0x1200, 19)], [0x1300]),
-                0x1200: ("helper", 0x120, 0, [(0x1000, 17)], []),
-                0x1300: ("lib_printf", 0x30, 1, [(0x1100, 17)], []),
+                0x1000: ("main", 0x80, 0, [], [0x1100, 0x1200, 0x1400]),
+                0x1100: ("sub_1100", 0x40, 0, [(0x1000, 17), (0x1200, 19)], [0x1300, 0x1400]),
+                0x1200: ("helper", 0x120, 0, [(0x1000, 17)], [0x1100, 0x1400]),
+                0x1300: ("lib_printf", 0x30, 1, [(0x1100, 17), (0x1600, 17), (0x9999, 17)], []),
                 0x1400: ("thunk_fn", 0x8, 2, [(0x1000, 17), (0x1100, 17), (0x1200, 17)], []),
                 0x1500: ("sub_1500", 0x50, 0, [], []),
-                0x1600: ("extra_named", 0x40, 0, [(0x1000, 17)], []),
+                0x1600: ("extra_named", 0x40, 0, [(0x1000, 17)], [0x1300]),
                 0x1700: ("sub_1700", 0x40, 0, [], []),
             }
             all_eas = list(specs.keys())
 
             counts = {"get_func": 0, "XrefsTo": 0, "FuncItems": 0}
+            xrefs_from_flags: list[int] = []
 
             def fake_get_func(ea):
                 counts["get_func"] += 1
@@ -2094,7 +2117,8 @@ class RedundantPassAndPaginationTests(unittest.TestCase):
                 counts["FuncItems"] += 1
                 return [ea]
 
-            def fake_xrefs_from(item_ea, _flags=0):
+            def fake_xrefs_from(item_ea, flags=0):
+                xrefs_from_flags.append(flags)
                 for target in specs[item_ea][4]:
                     yield types.SimpleNamespace(to=target, type=17)
 
@@ -2111,14 +2135,19 @@ class RedundantPassAndPaginationTests(unittest.TestCase):
             api_survey._get_strings_cache = lambda: []
             api_survey._MAX_FUNC_ITER = 6  # exercise truncation on 8 functions
 
-            # Standard mode: verify call counts (get_func once per all 8, XrefsTo/FuncItems once per capped 6).
+            # Standard mode: XrefsTo runs on capped 6, FuncItems runs only on top non-lib interesting funcs (5 <= 15) with XREF_FAR.
             std_res = api_survey.survey_binary.__wrapped__(detail_level="standard")
-            self.assertEqual(counts["get_func"], 8)
             self.assertEqual(counts["XrefsTo"], 6)
-            self.assertEqual(counts["FuncItems"], 6)
+            self.assertEqual(counts["FuncItems"], 5)
+            self.assertTrue(xrefs_from_flags)
+            self.assertTrue(all(f == 2 for f in xrefs_from_flags))
             self.assertIn("_note", std_res)
+            # Call edges within analyzed[:6]: 0x1000->(1100,1200,1400) [3], 0x1100->(1300,1400) [2], 0x1200->(1100,1400) [2] = 7.
+            # Outside caller 0x1600 and non-func 0x9999 are excluded; 0x1300, 0x1400, 0x1500 are leaves (3 leaves).
+            self.assertEqual(std_res["call_graph_summary"]["total_edges"], 7)
+            self.assertEqual(std_res["call_graph_summary"]["leaf_functions_count"], 3)
 
-            # Verify exact output parity with the legacy three-pass helpers.
+            # Verify exact output parity with the helper functions.
             expected_stats = api_survey._build_statistics(all_eas, 0, 0)
             expected_interesting = api_survey._build_interesting_functions(all_eas[:6], True)
             expected_cg = api_survey._build_call_graph_summary(all_eas[:6])
@@ -2135,6 +2164,31 @@ class RedundantPassAndPaginationTests(unittest.TestCase):
             self.assertEqual(min_res["statistics"], expected_stats)
             self.assertNotIn("interesting_functions", min_res)
             self.assertNotIn("call_graph_summary", min_res)
+
+            # >15 functions regression: FuncItems runs at most 15 times even when 25 functions are analyzed.
+            big_eas = [0x2000 + i * 0x20 for i in range(25)]
+            big_specs = {
+                ea: (
+                    f"fn_{i}",
+                    0x20,
+                    0,
+                    [(big_eas[0], 17)] if i > 0 else [],
+                    big_eas[1:] if i == 0 else [],
+                )
+                for i, ea in enumerate(big_eas)
+            }
+            specs.clear()
+            specs.update(big_specs)
+            all_eas[:] = big_eas
+            api_survey._MAX_FUNC_ITER = 100
+            counts["FuncItems"] = 0
+            xrefs_from_flags.clear()
+            big_res = api_survey.survey_binary.__wrapped__(detail_level="standard")
+            self.assertEqual(len(big_res["interesting_functions"]), 15)
+            self.assertEqual(counts["FuncItems"], 15)
+            self.assertTrue(all(f == 2 for f in xrefs_from_flags))
+            self.assertEqual(big_res["call_graph_summary"]["total_edges"], 24)
+            self.assertEqual(big_res["call_graph_summary"]["leaf_functions_count"], 24)
 
 
 class SerializationAndCachingPerfTests(unittest.TestCase):
@@ -2621,20 +2675,12 @@ class StreamingPaginationAndFusedScanTests(unittest.TestCase):
                 insn.ops = [types.SimpleNamespace(type=stubs["idaapi"].o_imm, value=0xCAFEBABE)]
                 return 4
 
-            def fake_xrefs_from(ea, _flags=0):
+            def fake_data_refs_from(ea):
                 nonlocal xref_calls
                 xref_calls += 1
-                if ea in (0x1000, 0x1004):
+                if ea in (0x1000, 0x1004, 0x2000):
                     # Both instructions reference the SAME string 0x6000 and SAME global 0x7000
-                    return [
-                        types.SimpleNamespace(to=0x6000, iscode=False),
-                        types.SimpleNamespace(to=0x7000, iscode=False),
-                    ]
-                if ea == 0x2000:
-                    return [
-                        types.SimpleNamespace(to=0x6000, iscode=False),
-                        types.SimpleNamespace(to=0x7000, iscode=False),
-                    ]
+                    return [0x6000, 0x7000]
                 return []
 
             def fake_get_func(ea):
@@ -2649,7 +2695,15 @@ class StreamingPaginationAndFusedScanTests(unittest.TestCase):
                 is_loaded_calls += 1
                 return ea in (0x6000, 0x7000)
 
+            xrefs_from_calls = 0
+
+            def fake_xrefs_from(_ea, _flags=0):
+                nonlocal xrefs_from_calls
+                xrefs_from_calls += 1
+                return []
+
             stubs["idautils"].FuncItems = fake_func_items
+            stubs["idautils"].DataRefsFrom = fake_data_refs_from
             stubs["idautils"].XrefsFrom = fake_xrefs_from
             stubs["idautils"].XrefsTo = lambda _ea, _f=0: []
             stubs["idautils"].CodeRefsTo = lambda _ea, _f=0: []
@@ -2691,6 +2745,7 @@ class StreamingPaginationAndFusedScanTests(unittest.TestCase):
             self.assertEqual(func_items_calls, 1)
             self.assertEqual(decode_calls, 3)
             self.assertEqual(xref_calls, 3)
+            self.assertEqual(xrefs_from_calls, 0)
             # Duplicate targets 0x6000 & 0x7000 only probed once each for globals
             self.assertEqual(is_loaded_calls, 2)
             self.assertEqual(len(res["callees"]), 1)
@@ -2717,6 +2772,419 @@ class StreamingPaginationAndFusedScanTests(unittest.TestCase):
             self.assertEqual(func_items_calls, 2)
             self.assertEqual(comp["string_usage"], {"hello": ["fn_1000", "fn_2000"]})
             self.assertTrue(any(g["addr"] == "0x7000" for g in comp["shared_globals"]))
+
+    def test_bounded_xref_streaming_pagination_and_function_caching(self):
+        with _mocked_ida_env() as stubs:
+            stubs["ida_bytes"].is_mapped = lambda _ea: True
+            stubs["ida_typeinf"].BTF_STRUCT = 1
+            stubs["ida_typeinf"].get_idati = lambda: object()
+            stubs["ida_typeinf"].get_udm_by_fullname = lambda _til, _name: 0
+            stubs["ida_idaapi"].BADADDR = 0xFFFFFFFFFFFFFFFF
+
+            class FakeTinfo:
+                def get_named_type(self, *_args):
+                    return True
+
+                def get_udm_tid(self, _idx):
+                    return 0xCAFE
+
+            stubs["ida_typeinf"].tinfo_t = FakeTinfo
+
+            # Group every 4 consecutive xref addresses into one enclosing function (start_ea aligned to 0x100).
+            stubs["idaapi"].get_func = lambda ea: types.SimpleNamespace(
+                start_ea=ea & ~0xFF, end_ea=(ea & ~0xFF) + 0x100
+            )
+            stubs["idaapi"].get_func_name = lambda ea: f"fn_{ea:x}"
+            stubs["ida_funcs"].get_func_name = lambda ea: f"fn_{ea:x}"
+
+            xrefs_yielded = 0
+
+            def lazy_field_xrefs(_tid):
+                nonlocal xrefs_yielded
+                for i in range(5000):
+                    xrefs_yielded += 1
+                    # 4 xrefs per function start address
+                    fn_base = 0x10000 + (i // 4) * 0x100
+                    yield types.SimpleNamespace(frm=fn_base + (i % 4) * 4, iscode=True)
+
+            stubs["idautils"].XrefsTo = lazy_field_xrefs
+
+            api_analysis = importlib.import_module("ida_pro_mcp.ida_mcp.api_analysis")
+            api_analysis.parse_address = lambda s: int(s, 0)
+
+            get_fn_calls = 0
+
+            def counting_get_fn(ea, raise_error=True):
+                nonlocal get_fn_calls
+                get_fn_calls += 1
+                return {"addr": hex(ea), "name": f"fn_{ea:x}", "size": "0x100"}
+
+            api_analysis.get_function = counting_get_fn
+
+            # 1. xrefs_to_field default count=200 stops after 201 yielded items and caches by start_ea (50 unique funcs).
+            res1 = api_analysis.xrefs_to_field.__wrapped__({"struct": "S", "field": "f"})[0]
+            self.assertEqual(len(res1["xrefs"]), 200)
+            self.assertEqual(res1["xref_count"], 200)
+            self.assertTrue(res1["more"])
+            self.assertEqual(res1["next_offset"], 200)
+            self.assertEqual(xrefs_yielded, 201)
+            self.assertEqual(get_fn_calls, 50)
+
+            # 2. xrefs_to_field sequential pagination skips offset without resolving functions.
+            xrefs_yielded = 0
+            get_fn_calls = 0
+            res2 = api_analysis.xrefs_to_field.__wrapped__(
+                {"struct": "S", "field": "f", "offset": 200, "count": 8}
+            )[0]
+            self.assertEqual(len(res2["xrefs"]), 8)
+            self.assertEqual(res2["xref_count"], 8)
+            self.assertTrue(res2["more"])
+            self.assertEqual(res2["next_offset"], 208)
+            self.assertEqual(xrefs_yielded, 209)
+            self.assertEqual(get_fn_calls, 2)
+            self.assertEqual(res2["xrefs"][0]["addr"], hex(0x10000 + 50 * 0x100))
+
+            # 3. xref_query bounds scan via max_scan, sets truncated=True, deduplicates/sorts, and caches functions.
+            xq_yielded = 0
+
+            def lazy_query_xrefs(_ea, _flags=0):
+                nonlocal xq_yielded
+                for i in range(5000):
+                    xq_yielded += 1
+                    fn_base = 0x20000 + (i // 4) * 0x100
+                    yield types.SimpleNamespace(frm=fn_base + (i % 4) * 4, iscode=(i % 2 == 0))
+
+            stubs["idautils"].XrefsTo = lazy_query_xrefs
+            stubs["idautils"].XrefsFrom = lambda _ea, _f=0: iter(())
+
+            get_fn_calls = 0
+            xq_res = api_analysis.xref_query.__wrapped__(
+                {"addr": "0x5000", "direction": "to", "offset": 0, "count": 8, "max_scan": 100}
+            )[0]
+            self.assertEqual(xq_yielded, 101)
+            self.assertTrue(xq_res.get("truncated"))
+            self.assertEqual(xq_res["total"], 100)
+            self.assertEqual(len(xq_res["data"]), 8)
+            self.assertEqual(get_fn_calls, 2)
+
+            # 4. trace_data_flow iterates xrefs lazily and stops at _MAX_TRACE_EDGES without draining generator.
+            stubs["idaapi"].is_loaded = lambda _ea: True
+            stubs["idaapi"].get_name = lambda _ea: ""
+            stubs["idc"].GetDisasm = lambda _ea: "nop"
+
+            trace_yielded = 0
+
+            def lazy_trace_xrefs(_ea, _flags=0):
+                nonlocal trace_yielded
+                for i in range(50_000):
+                    trace_yielded += 1
+                    yield types.SimpleNamespace(to=0x30000 + i * 4, frm=0x30000 + i * 4, iscode=True)
+
+            stubs["idautils"].XrefsFrom = lazy_trace_xrefs
+            api_comp = importlib.import_module("ida_pro_mcp.ida_mcp.api_composite")
+            api_comp._resolve_addr = lambda s: int(s, 0)
+            trace_res = api_comp.trace_data_flow.__wrapped__("0x1000", direction="forward", max_depth=2)
+            self.assertEqual(len(trace_res["edges"]), api_comp._MAX_TRACE_EDGES)
+            # Stops immediately once _MAX_TRACE_EDGES is reached (501 items peeked on first node, 0 on subsequent nodes).
+            self.assertLessEqual(trace_yielded, api_comp._MAX_TRACE_EDGES + 1)
+
+    def test_func_query_and_entity_query_streaming_and_bounded_heaps(self):
+        with _mocked_ida_env() as stubs:
+            total_funcs = 500
+            func_objs = [
+                types.SimpleNamespace(
+                    start_ea=0x10000 + i * 0x100,
+                    end_ea=0x10000 + i * 0x100 + ((i * 37) % 500 + 0x10),
+                )
+                for i in range(total_funcs)
+            ]
+            names_list = [(0x50000 + i * 0x10, f"sym_{i:04d}") for i in range(total_funcs)]
+
+            getn_calls = 0
+            nlist_ea_calls = 0
+            names_iter_calls = 0
+
+            def fake_getn_func(idx):
+                nonlocal getn_calls
+                getn_calls += 1
+                return func_objs[idx]
+
+            def fake_get_nlist_ea(idx):
+                nonlocal nlist_ea_calls
+                nlist_ea_calls += 1
+                return names_list[idx][0]
+
+            def fake_names_iter():
+                nonlocal names_iter_calls
+                for item in names_list:
+                    names_iter_calls += 1
+                    yield item
+
+            stubs["ida_funcs"].get_func_qty = lambda: total_funcs
+            stubs["ida_funcs"].getn_func = fake_getn_func
+            stubs["ida_funcs"].get_func_name = lambda ea: f"fn_{ea:x}"
+            stubs["ida_name"].get_nlist_size = lambda: total_funcs
+            stubs["ida_name"].get_nlist_ea = fake_get_nlist_ea
+            stubs["ida_name"].get_nlist_name = lambda idx: names_list[idx][1]
+            stubs["idautils"].Functions = lambda: [f.start_ea for f in func_objs]
+            stubs["idautils"].Names = fake_names_iter
+            stubs["idaapi"].get_func = lambda ea: next((f for f in func_objs if f.start_ea == ea), None)
+            stubs["idaapi"].getseg = lambda _ea: types.SimpleNamespace(name=".text")
+            stubs["idaapi"].get_segm_name = lambda seg: seg.name
+            stubs["ida_nalt"].get_tinfo = lambda _tif, _ea: False
+            stubs["ida_nalt"].get_import_module_qty = lambda: 0
+            stubs["idc"].get_item_size = lambda _ea: 8
+
+            api_core = importlib.import_module("ida_pro_mcp.ida_mcp.api_core")
+            api_core._strings_cache = [(0x80000 + i * 0x10, f"str_{i:04d}_" + "x" * (i % 20)) for i in range(total_funcs)]
+
+            # 1. func_query unfiltered address query (asc & desc) calls getn_func ONLY count times (5 vs 500).
+            getn_calls = 0
+            fq_asc = api_core.func_query.__wrapped__({"offset": 10, "count": 5, "sort_by": "addr"})[0]
+            self.assertEqual(getn_calls, 5)
+            self.assertEqual(fq_asc["next_offset"], 15)
+            self.assertEqual([r["addr"] for r in fq_asc["data"]], [hex(func_objs[i].start_ea) for i in range(10, 15)])
+
+            getn_calls = 0
+            fq_desc = api_core.func_query.__wrapped__(
+                {"offset": 2, "count": 4, "sort_by": "addr", "descending": True}
+            )[0]
+            self.assertEqual(getn_calls, 4)
+            self.assertEqual(
+                [r["addr"] for r in fq_desc["data"]],
+                [hex(func_objs[total_funcs - 1 - i].start_ea) for i in range(2, 6)],
+            )
+
+            # 2. func_query filtered address query stops early at offset + count + 1 matches.
+            getn_calls = 0
+            fq_filt = api_core.func_query.__wrapped__(
+                {"min_size": 0x10, "offset": 0, "count": 5, "sort_by": "addr"}
+            )[0]
+            self.assertEqual(getn_calls, 6)
+            self.assertEqual(fq_filt["next_offset"], 5)
+
+            # 3. func_query sorted by size uses bounded heap and matches full sort identically.
+            fq_size = api_core.func_query.__wrapped__(
+                {"offset": 3, "count": 5, "sort_by": "size", "descending": True}
+            )[0]
+            expected_by_size = sorted(
+                func_objs, key=lambda f: f.end_ea - f.start_ea, reverse=True
+            )[3:8]
+            self.assertEqual([r["addr"] for r in fq_size["data"]], [hex(f.start_ea) for f in expected_by_size])
+
+            # 4. entity_query unfiltered functions & names compute total in O(1) and only fetch count items.
+            getn_calls = 0
+            eq_fn = api_core.entity_query.__wrapped__(
+                {"kind": "functions", "offset": 20, "count": 5, "fields": ["addr", "name"]}
+            )[0]
+            self.assertEqual(getn_calls, 5)
+            self.assertEqual(eq_fn["total"], total_funcs)
+            self.assertEqual(eq_fn["next_offset"], 25)
+            self.assertEqual([r["addr"] for r in eq_fn["data"]], [hex(func_objs[i].start_ea) for i in range(20, 25)])
+
+            nlist_ea_calls = 0
+            eq_nm = api_core.entity_query.__wrapped__(
+                {"kind": "names", "offset": 5, "count": 3, "fields": ["addr", "name"]}
+            )[0]
+            self.assertEqual(nlist_ea_calls, 3)
+            self.assertEqual(eq_nm["total"], total_funcs)
+            self.assertEqual(eq_nm["next_offset"], 8)
+
+            # 5. entity_query with include_total=False stops enumerating early on filtered queries.
+            getn_calls = 0
+            eq_early = api_core.entity_query.__wrapped__(
+                {
+                    "kind": "functions",
+                    "filter": "fn_*",
+                    "offset": 0,
+                    "count": 4,
+                    "include_total": False,
+                    "fields": ["addr", "name"],
+                }
+            )[0]
+            self.assertEqual(getn_calls, 5)
+            self.assertEqual(eq_early["next_offset"], 4)
+            self.assertNotIn("total", eq_early)
+
+            # 6. entity_query globals with include_total=False stops Names() early.
+            names_iter_calls = 0
+            eq_g_early = api_core.entity_query.__wrapped__(
+                {
+                    "kind": "globals",
+                    "offset": 0,
+                    "count": 3,
+                    "include_total": False,
+                    "fields": ["addr", "name"],
+                }
+            )[0]
+            self.assertEqual(names_iter_calls, 4)
+            self.assertEqual(eq_g_early["next_offset"], 3)
+
+            # 7. entity_query strings sorted by length matches full sort identically.
+            eq_str = api_core.entity_query.__wrapped__(
+                {"kind": "strings", "sort_by": "length", "descending": True, "offset": 2, "count": 5}
+            )[0]
+            expected_strs = sorted(api_core._strings_cache, key=lambda t: len(t[1]), reverse=True)[2:7]
+            self.assertEqual([r["addr"] for r in eq_str["data"]], [hex(t[0]) for t in expected_strs])
+            self.assertEqual(eq_str["total"], total_funcs)
+
+
+class LazyDecompilerRefreshAndXrefScannerTests(unittest.TestCase):
+    def test_lazy_mark_cfunc_dirty_headless_rename_entry_comments_and_open_widget(self):
+        with _mocked_ida_env() as stubs:
+            decompile_func_calls = 0
+            dirty_eas: list[int] = []
+            refresh_view_args: list[bool] = []
+            refresh_ctext_calls = 0
+
+            def fail_decompile_func(*_args, **_kwargs):
+                nonlocal decompile_func_calls
+                decompile_func_calls += 1
+                raise AssertionError("decompile_func must not be called by refresh_decompiler_ctext")
+
+            stubs["ida_hexrays"].init_hexrays_plugin = lambda: True
+            stubs["ida_hexrays"].decompile_func = fail_decompile_func
+            stubs["ida_hexrays"].mark_cfunc_dirty = lambda ea: dirty_eas.append(ea)
+            stubs["ida_hexrays"].rename_lvar = lambda _ea, _old, _new: True
+            # Headless idalib mode: get_current_widget returns None
+            stubs["ida_kernwin"].get_current_widget = lambda: None
+            stubs["ida_hexrays"].get_widget_vdui = lambda _w: None
+
+            stubs["idaapi"].get_func = lambda ea: types.SimpleNamespace(start_ea=ea & ~0xF)
+            stubs["idaapi"].get_name = lambda ea: f"sub_{ea:x}"
+            stubs["idaapi"].get_flags = lambda _ea: 0
+            stubs["idaapi"].is_loaded = lambda _ea: True
+            stubs["ida_bytes"].get_full_flags = lambda _ea: 0
+            stubs["ida_name"].is_uname = lambda _name: False
+            stubs["idaapi"].get_name_ea = lambda _bad, _n: stubs["idaapi"].BADADDR
+            stubs["idaapi"].set_name = lambda _ea, _name, _flags=0: True
+            stubs["idaapi"].SN_CHECK = 0
+            stubs["idaapi"].set_cmt = lambda _ea, _cmt, _rpt: True
+            stubs["idc"].set_func_cmt = lambda _ea, _cmt, _rpt: True
+            stubs["ida_dirtree"].get_std_dirtree = lambda _kind: None
+
+            utils = importlib.import_module("ida_pro_mcp.ida_mcp.utils")
+            api_modify = importlib.import_module("ida_pro_mcp.ida_mcp.api_modify")
+            api_modify.parse_address = lambda s: int(s, 0)
+
+            # 1. Headless batch rename calls mark_cfunc_dirty and zero decompile_func
+            out = api_modify.rename.__wrapped__(
+                {
+                    "func": [
+                        {"addr": "0x1000", "name": "alpha"},
+                        {"addr": "0x2000", "name": "beta"},
+                    ],
+                    "local": [{"func_addr": "0x1000", "old": "v1", "new": "x1"}],
+                }
+            )
+            self.assertEqual(out["summary"]["ok"], 3)
+            self.assertEqual(decompile_func_calls, 0)
+            self.assertEqual(dirty_eas, [0x1000, 0x2000])
+
+            # 2. Function-entry comments call zero decompile_checked and mark dirty
+            dirty_eas.clear()
+            decompile_calls = 0
+
+            def fail_decompile_checked(_ea):
+                nonlocal decompile_calls
+                decompile_calls += 1
+                raise AssertionError("Function-entry comment should not decompile")
+
+            api_modify.decompile_checked = fail_decompile_checked
+            cmt_res = api_modify.set_comments.__wrapped__(
+                [
+                    {"addr": "0x1000", "comment": "entry 1"},
+                    {"addr": "0x2000", "comment": "entry 2"},
+                ]
+            )
+            self.assertEqual(cmt_res, [{"addr": "0x1000"}, {"addr": "0x2000"}])
+            self.assertEqual(decompile_calls, 0)
+            self.assertEqual(dirty_eas, [0x1000, 0x2000])
+
+            # 3. Open matching pseudocode widget triggers refresh_view(True)
+            dirty_eas.clear()
+            fake_widget = object()
+            fake_vu = types.SimpleNamespace(
+                cfunc=types.SimpleNamespace(entry_ea=0x1000),
+                refresh_view=lambda force: refresh_view_args.append(force),
+            )
+            stubs["ida_kernwin"].get_current_widget = lambda: fake_widget
+            stubs["ida_hexrays"].get_widget_vdui = lambda w: fake_vu if w is fake_widget else None
+
+            utils.refresh_decompiler_ctext(0x1000)
+            self.assertEqual(dirty_eas, [0x1000])
+            self.assertEqual(refresh_view_args, [True])
+
+            # 4. Open widget for a different function or cfunc=None does not refresh view
+            refresh_view_args.clear()
+            utils.refresh_decompiler_ctext(0x2000)
+            self.assertEqual(refresh_view_args, [])
+            fake_vu.cfunc = None
+            utils.refresh_decompiler_ctext(0x1000)
+            self.assertEqual(refresh_view_args, [])
+
+            # 5. Fallback to refresh_ctext() when refresh_view is unavailable
+            def on_refresh_ctext():
+                nonlocal refresh_ctext_calls
+                refresh_ctext_calls += 1
+
+            fake_vu_ctext = types.SimpleNamespace(
+                cfunc=types.SimpleNamespace(entry_ea=0x1000),
+                refresh_ctext=on_refresh_ctext,
+            )
+            stubs["ida_hexrays"].get_widget_vdui = lambda _w: fake_vu_ctext
+            utils.refresh_decompiler_ctext(0x1000)
+            self.assertEqual(refresh_ctext_calls, 1)
+
+            # 6. Errors from mark_cfunc_dirty propagate into refresh_error
+            stubs["ida_hexrays"].mark_cfunc_dirty = lambda _ea: (_ for _ in ()).throw(
+                RuntimeError("dirty failed")
+            )
+            err_res = api_modify.set_comments.__wrapped__([{"addr": "0x1000", "comment": "x"}])
+            self.assertIn("dirty failed", err_res[0]["refresh_error"])
+
+    def test_callgraph_uses_xref_far_and_preserves_leaf_edges_at_max_depth(self):
+        with _mocked_ida_env() as stubs:
+            xref_flags_seen: list[int] = []
+            stubs["ida_xref"].XREF_FAR = 1
+            stubs["ida_xref"].fl_CN = 17
+            stubs["ida_xref"].fl_CF = 16
+
+            funcs = {
+                0x1000: types.SimpleNamespace(start_ea=0x1000, end_ea=0x1010),
+                0x2000: types.SimpleNamespace(start_ea=0x2000, end_ea=0x2010),
+                0x3000: types.SimpleNamespace(start_ea=0x3000, end_ea=0x3010),
+            }
+            stubs["idaapi"].get_func = lambda ea: funcs.get(ea)
+            stubs["ida_funcs"].get_func_name = lambda ea: f"fn_{ea:x}"
+            stubs["idautils"].FuncItems = lambda start_ea: [start_ea]
+
+            def fake_xrefs_from(item_ea, flags=0):
+                xref_flags_seen.append(flags)
+                if item_ea == 0x1000:
+                    return [
+                        types.SimpleNamespace(iscode=True, type=17, to=0x2000),
+                        types.SimpleNamespace(iscode=False, type=1, to=0x9000),
+                    ]
+                if item_ea == 0x2000:
+                    return [types.SimpleNamespace(iscode=True, type=16, to=0x3000)]
+                return []
+
+            stubs["idautils"].XrefsFrom = fake_xrefs_from
+
+            api_analysis = importlib.import_module("ida_pro_mcp.ida_mcp.api_analysis")
+            api_analysis.parse_address = lambda s: int(s, 0)
+
+            res = api_analysis.callgraph.__wrapped__("0x1000", max_depth=1)[0]
+            # Every callgraph XrefsFrom call must pass ida_xref.XREF_FAR
+            self.assertTrue(xref_flags_seen)
+            self.assertTrue(all(f == stubs["ida_xref"].XREF_FAR for f in xref_flags_seen))
+            # Nodes at depth 0 and 1 are included; edge from depth 1 -> 0x3000 is preserved
+            self.assertEqual([n["addr"] for n in res["nodes"]], ["0x1000", "0x2000"])
+            self.assertEqual(
+                [(e["from"], e["to"]) for e in res["edges"]],
+                [("0x1000", "0x2000"), ("0x2000", "0x3000")],
+            )
 
 
 if __name__ == "__main__":
