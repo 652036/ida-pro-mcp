@@ -309,11 +309,16 @@ def py_exec_file(
     globals dict (no locals split), so top-level definitions are visible to all
     code in the script. Handles large scripts that would be unwieldy as inline code.
     """
-    if not os.path.isfile(file_path):
-        return {"result": "", "stdout": "", "stderr": f"File not found: {file_path}"}
+    from .rpc import ToolErrorResult
 
-    stdout_capture = io.StringIO()
-    stderr_capture = io.StringIO()
+    if not os.path.isfile(file_path):
+        return ToolErrorResult(
+            {"result": "", "stdout": "", "stderr": f"File not found: {file_path}"}
+        )
+
+    max_output_chars = _get_max_py_output_chars()
+    stdout_capture = _BoundedStringIO(max_output_chars)
+    stderr_capture = _BoundedStringIO(max_output_chars)
     old_stdout = sys.stdout
     old_stderr = sys.stderr
 
@@ -331,15 +336,15 @@ def py_exec_file(
 
         exec(compile(code, file_path, "exec"), exec_globals)
 
-        stdout_text = stdout_capture.getvalue()
-        stderr_text = stderr_capture.getvalue()
+        stdout_text = stdout_capture.getvalue_bounded()
+        stderr_text = stderr_capture.getvalue_bounded()
 
         result_value = ""
         if "result" in exec_globals and exec_globals["result"] is not None:
             result_value = str(exec_globals["result"])
 
         return {
-            "result": result_value,
+            "result": _cap_text(result_value, max_output_chars),
             "stdout": stdout_text,
             "stderr": stderr_text,
         }
@@ -347,11 +352,13 @@ def py_exec_file(
     except Exception:
         import traceback
 
-        return {
-            "result": "",
-            "stdout": stdout_capture.getvalue(),
-            "stderr": traceback.format_exc(),
-        }
+        return ToolErrorResult(
+            {
+                "result": "",
+                "stdout": stdout_capture.getvalue_bounded(),
+                "stderr": _cap_text(traceback.format_exc(), max_output_chars),
+            }
+        )
     finally:
         sys.stdout = old_stdout
         sys.stderr = old_stderr

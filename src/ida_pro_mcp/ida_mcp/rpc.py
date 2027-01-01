@@ -1,3 +1,4 @@
+import itertools
 import json
 import os
 import shlex
@@ -83,11 +84,16 @@ def _generate_output_id() -> str:
 
 OUTPUT_LIMIT_PREVIEW_ITEMS = 10
 OUTPUT_LIMIT_PREVIEW_STR_LEN = 4000
+OUTPUT_LIMIT_PREVIEW_DICT_ENTRIES = 100
 OUTPUT_LIMIT_PREVIEW_MAX_CHARS = 40000
 
 
 def _truncate_value_with_limits(
-    value: Any, depth: int, string_limit: int, item_limit: int
+    value: Any,
+    depth: int,
+    string_limit: int,
+    item_limit: int,
+    dict_limit: int | None = None,
 ) -> Any:
     if isinstance(value, str) and len(value) > string_limit:
         if string_limit == 0:
@@ -100,14 +106,28 @@ def _truncate_value_with_limits(
         # so sentinels can break structured output validation. Truncation is reported
         # via _meta.ida_mcp and the download_hint content.
         return [
-            _truncate_value_with_limits(item, depth + 1, string_limit, item_limit)
+            _truncate_value_with_limits(
+                item, depth + 1, string_limit, item_limit, dict_limit
+            )
             for item in value[:item_limit]
         ]
 
     if isinstance(value, dict):
+        # IMPORTANT: Do not inject sentinel keys like "_truncated" into dicts.
+        # Preserve fixed-shape TypedDict schemas (additionalProperties: false)
+        # while bounding arbitrarily wide maps across truncation tiers.
+        if dict_limit == 0:
+            return {}
+        items = (
+            itertools.islice(value.items(), dict_limit)
+            if dict_limit is not None and len(value) > dict_limit
+            else value.items()
+        )
         return {
-            k: _truncate_value_with_limits(v, depth + 1, string_limit, item_limit)
-            for k, v in value.items()
+            k: _truncate_value_with_limits(
+                v, depth + 1, string_limit, item_limit, dict_limit
+            )
+            for k, v in items
         }
 
     return value
@@ -117,27 +137,34 @@ def _truncate_value_with_serialized(value: Any, depth: int = 0) -> tuple[Any, st
     """Build a schema-preserving preview and return it with its serialized JSON.
 
     Uses a fast-path check on the loosest tier followed by binary search over
-    the remaining tiers, guaranteeing at most 3 JSON serialization checks.
+    the remaining tiers, guaranteeing at most 3 JSON serialization checks
+    before the guaranteed fallback tier.
     """
     limits = (
-        (OUTPUT_LIMIT_PREVIEW_STR_LEN, OUTPUT_LIMIT_PREVIEW_ITEMS),
-        (1000, 5),
-        (300, 2),
-        (50, 1),
-        (0, 0),
+        (
+            OUTPUT_LIMIT_PREVIEW_STR_LEN,
+            OUTPUT_LIMIT_PREVIEW_ITEMS,
+            OUTPUT_LIMIT_PREVIEW_DICT_ENTRIES,
+        ),
+        (1000, 5, 50),
+        (300, 2, 20),
+        (50, 1, 10),
+        (0, 0, 0),
     )
-    first = _truncate_value_with_limits(value, depth, limits[0][0], limits[0][1])
+    first = _truncate_value_with_limits(
+        value, depth, limits[0][0], limits[0][1], limits[0][2]
+    )
     first_serialized = json.dumps(first)
     if len(first_serialized) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
         return first, first_serialized
 
     lo = 1
-    hi = len(limits) - 2  # Exclude (0, 0) guaranteed fallback
+    hi = len(limits) - 2  # Exclude (0, 0, 0) guaranteed fallback
     best: tuple[Any, str] | None = None
     while lo <= hi:
         mid = (lo + hi) // 2
         candidate = _truncate_value_with_limits(
-            value, depth, limits[mid][0], limits[mid][1]
+            value, depth, limits[mid][0], limits[mid][1], limits[mid][2]
         )
         candidate_serialized = json.dumps(candidate)
         if len(candidate_serialized) <= OUTPUT_LIMIT_PREVIEW_MAX_CHARS:
@@ -148,7 +175,7 @@ def _truncate_value_with_serialized(value: Any, depth: int = 0) -> tuple[Any, st
 
     if best is not None:
         return best
-    fallback = _truncate_value_with_limits(value, depth, 0, 0)
+    fallback = _truncate_value_with_limits(value, depth, 0, 0, 0)
     return fallback, json.dumps(fallback)
 
 

@@ -156,6 +156,12 @@ class _McpSseConnection:
         self.session_id = str(uuid.uuid4())
         self.alive = True
         self.protocol_version: str | None = None
+        self._write_lock = threading.Lock()
+
+    def close(self) -> None:
+        """Mark the SSE connection closed under the write lock."""
+        with self._write_lock:
+            self.alive = False
 
     def send_event(self, event_type: str, data):
         """Send an SSE event to the client
@@ -167,19 +173,23 @@ class _McpSseConnection:
         if not self.alive:
             return False
 
-        try:
-            # SSE format: "event: type\ndata: content\n\n"
-            if isinstance(data, str):
-                data_str = f"data: {data}\n\n"
-            else:
-                data_str = f"data: {json.dumps(data)}\n\n"
-            message = f"event: {event_type}\n{data_str}".encode("utf-8")
-            self.wfile.write(message)
-            self.wfile.flush()  # Ensure data is sent immediately
-            return True
-        except (BrokenPipeError, OSError):
-            self.alive = False
-            return False
+        # SSE format: "event: type\ndata: content\n\n"
+        if isinstance(data, str):
+            data_str = f"data: {data}\n\n"
+        else:
+            data_str = f"data: {json.dumps(data)}\n\n"
+        message = f"event: {event_type}\n{data_str}".encode("utf-8")
+
+        with self._write_lock:
+            if not self.alive:
+                return False
+            try:
+                self.wfile.write(message)
+                self.wfile.flush()  # Ensure data is sent immediately
+                return True
+            except (BrokenPipeError, OSError, ValueError):
+                self.alive = False
+                return False
 
 
 def _origin_allowed_by_policy(
@@ -841,7 +851,7 @@ class McpHttpRequestHandler(BaseHTTPRequestHandler):
                     last_ping = now
 
         finally:
-            conn.alive = False
+            conn.close()
             if conn.session_id in self.mcp_server._sse_connections:
                 del self.mcp_server._sse_connections[conn.session_id]
 
@@ -1182,8 +1192,8 @@ class McpServer:
         self._running = False
 
         # Close all SSE connections
-        for conn in self._sse_connections.values():
-            conn.alive = False
+        for conn in list(self._sse_connections.values()):
+            conn.close()
         self._sse_connections.clear()
         self._shutdown_http_connections()
 
@@ -1456,7 +1466,9 @@ class McpServer:
             self._tool_schema_cache[func_name] = (func, schema)
         return schema
 
-    def _mcp_tools_list(self, _meta: dict | None = None) -> dict:
+    def _mcp_tools_list(
+        self, cursor: str | None = None, _meta: dict | None = None
+    ) -> dict:
         """MCP tools/list method"""
         enabled = getattr(self._enabled_extensions, "data", set())
         tools = []
@@ -1521,11 +1533,16 @@ class McpServer:
             if request_id is not None:
                 unregister_pending_request(request_id)
 
-    def _mcp_notifications_initialized(self) -> None:
+    def _mcp_notifications_initialized(self, _meta: dict | None = None) -> None:
         """MCP notifications/initialized - client signals initialization complete"""
         # Notifications don't return a response
 
-    def _mcp_notifications_cancelled(self, requestId: int | str, reason: str | None = None) -> None:
+    def _mcp_notifications_cancelled(
+        self,
+        requestId: int | str,
+        reason: str | None = None,
+        _meta: dict | None = None,
+    ) -> None:
         """MCP notifications/cancelled - cancel an in-flight request"""
         if cancel_request(requestId):
             logger.info(
@@ -1535,7 +1552,9 @@ class McpServer:
             )
         # Notifications don't return a response
 
-    def _mcp_resources_list(self, _meta: dict | None = None) -> dict:
+    def _mcp_resources_list(
+        self, cursor: str | None = None, _meta: dict | None = None
+    ) -> dict:
         """MCP resources/list method - returns static resources only (no URI parameters)"""
         resources = []
         for func_name, func in self.resources.methods.items():
@@ -1554,7 +1573,9 @@ class McpServer:
 
         return {"resources": resources}
 
-    def _mcp_resource_templates_list(self, _meta: dict | None = None) -> dict:
+    def _mcp_resource_templates_list(
+        self, cursor: str | None = None, _meta: dict | None = None
+    ) -> dict:
         """MCP resources/templates/list method - returns parameterized resource templates"""
         templates = []
         for func_name, func in self.resources.methods.items():
@@ -1674,7 +1695,9 @@ class McpServer:
             return minimal
         return "{}"
 
-    def _mcp_prompts_list(self, _meta: dict | None = None) -> dict:
+    def _mcp_prompts_list(
+        self, cursor: str | None = None, _meta: dict | None = None
+    ) -> dict:
         """MCP prompts/list method"""
         return {
             "prompts": [

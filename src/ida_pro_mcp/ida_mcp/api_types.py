@@ -17,6 +17,7 @@ from .utils import (
     paginate,
     pattern_filter,
     parse_address,
+    resolve_page_bounds,
     get_type_by_name,
     parse_decls_ctypes,
     my_modifier_t,
@@ -479,11 +480,17 @@ def search_structs(
     filter: Annotated[
         str, "Case-insensitive substring to search for in structure names"
     ],
+    offset: Annotated[int, "Pagination offset (default: 0)"] = 0,
+    count: Annotated[
+        int, "Maximum number of matching structs to return (default: 100)"
+    ] = 100,
 ) -> list[SearchStructResult]:
     """Search local structs/unions by name pattern."""
+    offset, eff_count = resolve_page_bounds(offset, count)
     results = []
     filter_lower = filter.lower()
     til = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
+    matched = 0
 
     for ordinal, type_name in compat.iter_numbered_type_names():
         if filter_lower not in type_name.lower():
@@ -491,6 +498,10 @@ def search_structs(
         tif = ida_typeinf.tinfo_t()
         if not tif.get_numbered_type(til, ordinal) or not tif.is_udt():
             continue
+        if matched < offset:
+            matched += 1
+            continue
+        matched += 1
         udt_data = ida_typeinf.udt_type_data_t()
         if tif.get_udt_details(udt_data):
             cardinality = udt_data.size()
@@ -508,6 +519,8 @@ def search_structs(
                 "ordinal": ordinal,
             }
         )
+        if len(results) >= eff_count:
+            break
 
     return results
 

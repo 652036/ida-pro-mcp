@@ -303,7 +303,10 @@ def analyze_function(
     except IDAError as exc:
         return ToolErrorResult({"addr": addr, "error": str(exc)})
 
-    return _analyze_function_internal(ea, include_asm=include_asm)
+    result = _analyze_function_internal(ea, include_asm=include_asm)
+    if result.get("error"):
+        return ToolErrorResult(result)
+    return result
 
 
 # ---------------------------------------------------------------------------

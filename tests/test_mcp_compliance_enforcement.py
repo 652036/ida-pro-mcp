@@ -7,6 +7,7 @@ import logging
 import os
 import pathlib
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -831,6 +832,553 @@ class SupervisorParamsValidationTests(unittest.TestCase):
             self.assertIsNone(notif)
         finally:
             supmod.supervisor = old_sup
+
+
+class ProtocolAndComplianceHardeningTests(unittest.TestCase):
+    def test_call_worker_tool_isolates_internal_protocol_and_parses_fallback_and_cleans_up_on_close(
+        self,
+    ):
+        sup = supmod.IdalibSupervisor(supmod.McpServer("sup-proto"))
+        captured_headers: list[dict[str, str]] = []
+
+        class _FakeResponse:
+            status = 200
+            reason = "OK"
+            will_close = False
+
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+        class _FakeConn:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def connect(self):
+                pass
+
+            def request(self, _method, _path, _body, headers):
+                captured_headers.append(dict(headers))
+
+            def getresponse(self):
+                return _FakeResponse(self._body)
+
+            def close(self):
+                pass
+
+        worker = supmod.WorkerSession(
+            session_id="sess1",
+            input_path="/tmp/fake.bin",
+            filename="fake.bin",
+            host="127.0.0.1",
+            port=19999,
+            backend="worker",
+            owned=True,
+        )
+
+        # 1. Under legacy client protocols (2024-11-05, 2025-03-26), call_worker_tool
+        #    must send the internal structured protocol version (2025-06-18), while
+        #    restoring the client's protocol version for normal forwarded RPCs.
+        for legacy_proto in ("2024-11-05", "2025-03-26"):
+            captured_headers.clear()
+            sup.mcp._protocol_version.data = legacy_proto
+            try:
+                self.assertEqual(
+                    sup._worker_request_headers()["Mcp-Protocol-Version"],
+                    legacy_proto,
+                )
+                structured_reply = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "content": [{"type": "text", "text": "summary"}],
+                            "structuredContent": {"ok": True, "status": "ready"},
+                            "isError": False,
+                        },
+                    }
+                ).encode("utf-8")
+                with mock.patch.object(
+                    sup,
+                    "_acquire_worker_conn",
+                    return_value=(_FakeConn(structured_reply), False),
+                ):
+                    res = sup.call_worker_tool(worker, "idb_status")
+                self.assertEqual(res, {"ok": True, "status": "ready"})
+                self.assertEqual(len(captured_headers), 1)
+                self.assertEqual(
+                    captured_headers[0]["Mcp-Protocol-Version"], "2025-06-18"
+                )
+                # Restored after call_worker_tool returns
+                self.assertEqual(
+                    sup._worker_request_headers()["Mcp-Protocol-Version"],
+                    legacy_proto,
+                )
+            finally:
+                delattr(sup.mcp._protocol_version, "data")
+
+        # 2. Fallback parser decodes JSON from content[0]["text"] when structuredContent is absent
+        legacy_reply = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps({"ok": True, "saved_path": "/tmp/a.i64"}),
+                    }
+                ],
+                "isError": False,
+            },
+        }
+        with mock.patch.object(sup, "_worker_rpc", return_value=legacy_reply):
+            parsed = sup.call_worker_tool(worker, "idb_save")
+        self.assertEqual(parsed, {"ok": True, "saved_path": "/tmp/a.i64"})
+
+        # 3. close_session under legacy client protocol saves and cleans up partial DB files
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_path = pathlib.Path(tmpdir) / "sample.bin"
+            bin_path.write_bytes(b"\x7fELF")
+            partial_files = [
+                pathlib.Path(str(bin_path) + ext)
+                for ext in supmod.PARTIAL_DATABASE_EXTENSIONS
+            ]
+            for pf in partial_files:
+                pf.write_bytes(b"partial")
+
+            sess = supmod.WorkerSession(
+                session_id="legacy-close",
+                input_path=str(bin_path),
+                filename="sample.bin",
+                host="127.0.0.1",
+                port=19998,
+                backend="worker",
+                owned=True,
+            )
+            sup.sessions[sess.session_id] = sess
+            sup.mcp._protocol_version.data = "2024-11-05"
+            try:
+                with (
+                    mock.patch.object(sup, "_session_is_reachable", return_value=True),
+                    mock.patch.object(sup, "_terminate_worker"),
+                    mock.patch.object(
+                        sup,
+                        "_worker_rpc",
+                        return_value={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "content": [
+                                    {"type": "text", "text": json.dumps({"ok": True})}
+                                ],
+                                "isError": False,
+                            },
+                        },
+                    ),
+                ):
+                    info = sup.close_session(sess.session_id, save=True)
+            finally:
+                delattr(sup.mcp._protocol_version, "data")
+
+            self.assertTrue(info["success"])
+            self.assertTrue(info["saved"])
+            for pf in partial_files:
+                self.assertFalse(pf.exists(), f"Partial DB file was not cleaned up: {pf}")
+
+    def test_sse_connection_80_concurrent_32kib_writes_produce_zero_corrupted_frames(self):
+        zeromcp_mcp = importlib.import_module(McpServer.__module__)
+        sse_cls = zeromcp_mcp._McpSseConnection
+
+        class _ChunkingBuffer:
+            """Splits writes into 1 KiB chunks with thread yields to expose missing locks."""
+
+            def __init__(self):
+                self.chunks: list[bytes] = []
+
+            def write(self, data: bytes) -> int:
+                for off in range(0, len(data), 1024):
+                    self.chunks.append(data[off : off + 1024])
+                    time.sleep(0)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def getvalue(self) -> bytes:
+                return b"".join(self.chunks)
+
+        buf = _ChunkingBuffer()
+        conn = sse_cls(buf)
+        self.assertTrue(hasattr(conn, "_write_lock"))
+
+        num_writers = 80
+        payload_size = 32 * 1024
+        barrier = threading.Barrier(num_writers)
+        results: list[bool] = [False] * num_writers
+
+        def _writer(idx: int) -> None:
+            barrier.wait()
+            pad = f"{idx:04d}" * (payload_size // 4)
+            results[idx] = conn.send_event("message", {"id": idx, "pad": pad})
+
+        threads = [
+            threading.Thread(target=_writer, args=(i,)) for i in range(num_writers)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+
+        self.assertTrue(all(results))
+        raw = buf.getvalue().decode("utf-8")
+        frames = [f for f in raw.split("\n\n") if f]
+        self.assertEqual(len(frames), num_writers)
+
+        seen_ids: set[int] = set()
+        for frame in frames:
+            lines = frame.split("\n")
+            self.assertEqual(len(lines), 2, "Interleaved/corrupted SSE frame detected")
+            self.assertEqual(lines[0], "event: message")
+            self.assertTrue(lines[1].startswith("data: "))
+            obj = json.loads(lines[1][len("data: ") :])
+            idx = obj["id"]
+            seen_ids.add(idx)
+            self.assertEqual(len(obj["pad"]), payload_size)
+            self.assertTrue(obj["pad"].startswith(f"{idx:04d}"))
+            self.assertTrue(obj["pad"].endswith(f"{idx:04d}"))
+
+        self.assertEqual(seen_ids, set(range(num_writers)))
+
+        # close() acquires _write_lock and prevents further writes
+        conn.close()
+        self.assertFalse(conn.alive)
+        self.assertFalse(conn.send_event("message", {"after": "close"}))
+
+    def test_list_methods_accept_cursor_null_and_notifications_accept_meta(self):
+        srv = McpServer("cursor-meta-test")
+
+        @srv.tool
+        def echo(text: str) -> str:
+            """Echo text."""
+            return text
+
+        @srv.resource("test://static")
+        def static_res() -> dict:
+            """Static resource."""
+            return {"ok": True}
+
+        @srv.resource("test://item/{item_id}")
+        def tmpl_res(item_id: str) -> dict:
+            """Template resource."""
+            return {"id": item_id}
+
+        @srv.prompt
+        def greet(name: str) -> str:
+            """Greet prompt."""
+            return f"hi {name}"
+
+        for method, expected_key in (
+            ("tools/list", "tools"),
+            ("resources/list", "resources"),
+            ("resources/templates/list", "resourceTemplates"),
+            ("prompts/list", "prompts"),
+        ):
+            for params in (
+                {"cursor": None},
+                {"cursor": "next-page"},
+                {"cursor": None, "_meta": {"progressToken": "tok-1"}},
+            ):
+                with self.subTest(method=method, params=params):
+                    resp = srv.registry.dispatch(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": method,
+                            "params": params,
+                        }
+                    )
+                    self.assertIsNotNone(resp)
+                    self.assertIn("result", resp, f"{method} failed for {params}: {resp}")
+                    self.assertIn(expected_key, resp["result"])
+
+        # notifications/initialized with _meta
+        init_resp = srv.registry.dispatch(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": {"_meta": {"client": "test"}},
+            }
+        )
+        self.assertIsNone(init_resp)
+
+        # notifications/cancelled with _meta actually cancels a registered request
+        jrpc_mod = importlib.import_module(
+            srv.__class__.__module__.rsplit(".", 1)[0] + ".jsonrpc"
+        )
+        req_id = "cancel-meta-req-42"
+        cancel_event = jrpc_mod.register_pending_request(req_id)
+        try:
+            cancel_resp = srv.registry.dispatch(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {
+                        "requestId": req_id,
+                        "reason": "timeout",
+                        "_meta": {"traceId": "abc"},
+                    },
+                }
+            )
+            self.assertIsNone(cancel_resp)
+            self.assertTrue(cancel_event.is_set())
+        finally:
+            jrpc_mod.unregister_pending_request(req_id)
+
+    def test_py_exec_file_and_analyze_function_error_flags_and_stdout_cap(self):
+        with _mocked_ida_env() as stubs:
+            stubs["idaapi"].get_func = lambda _ea: None
+            stubs["idaapi"].BADADDR = 0xFFFFFFFFFFFFFFFF
+            stubs["idaapi"].get_name_ea = lambda _from, _name: 0xFFFFFFFFFFFFFFFF
+            stubs["ida_funcs"].get_func = lambda _ea: None
+
+            ida_mcp = importlib.import_module("ida_pro_mcp.ida_mcp")
+            srv = ida_mcp.MCP_SERVER
+
+            def call_tool(name: str, arguments: dict) -> dict:
+                resp = srv.registry.dispatch(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments},
+                    }
+                )
+                self.assertIsNotNone(resp)
+                self.assertIn("result", resp, f"Expected tool result for {name}, got {resp}")
+                return resp["result"]
+
+            # 1. py_exec_file: missing file -> isError: true
+            missing = call_tool(
+                "py_exec_file", {"file_path": "/nonexistent/path/definitely_missing.py"}
+            )
+            self.assertTrue(missing["isError"])
+            missing_body = json.loads(missing["content"][0]["text"])
+            self.assertIn("File not found", missing_body["stderr"])
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                # 2. py_exec_file: single-globals semantics + stdout/result cap
+                ok_script = pathlib.Path(tmpdir) / "ok_script.py"
+                ok_script.write_text(
+                    "def helper(x):\n"
+                    "    return x * 2\n"
+                    "print('A' * 500)\n"
+                    "vals = [helper(i) for i in range(3)]\n"
+                    "result = 'R' * 500 + ':' + str(vals)\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(
+                    os.environ, {"IDA_MCP_MAX_PY_OUTPUT_CHARS": "120"}
+                ):
+                    ok_res = call_tool("py_exec_file", {"file_path": str(ok_script)})
+                self.assertFalse(ok_res["isError"])
+                sc = ok_res["structuredContent"]
+                self.assertIn("[output truncated at 120 chars]", sc["stdout"])
+                self.assertLessEqual(len(sc["stdout"]), 180)
+                self.assertIn("[truncated at 120 chars]", sc["result"])
+                self.assertLessEqual(len(sc["result"]), 180)
+
+                # 3. py_exec_file: exception -> isError: true with bounded stdout & stderr
+                err_script = pathlib.Path(tmpdir) / "err_script.py"
+                err_script.write_text(
+                    "print('B' * 500)\n"
+                    "raise RuntimeError('boom_' + 'Z' * 500)\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(
+                    os.environ, {"IDA_MCP_MAX_PY_OUTPUT_CHARS": "120"}
+                ):
+                    err_res = call_tool("py_exec_file", {"file_path": str(err_script)})
+                self.assertTrue(err_res["isError"])
+                err_body = json.loads(err_res["content"][0]["text"])
+                self.assertIn("[output truncated at 120 chars]", err_body["stdout"])
+                self.assertIn("[truncated at 120 chars]", err_body["stderr"])
+
+            # 4. analyze_function: valid address with no function -> isError: true
+            no_func = call_tool("analyze_function", {"addr": "0x401000"})
+            self.assertTrue(no_func["isError"])
+            no_func_body = json.loads(no_func["content"][0]["text"])
+            self.assertEqual(no_func_body["addr"], "0x401000")
+            self.assertIn("No function", no_func_body["error"])
+
+            # 5. analyze_function: internal exception -> isError: true
+            def _boom(_ea):
+                raise RuntimeError("internal db failure")
+
+            stubs["idaapi"].get_func = _boom
+            boom_res = call_tool("analyze_function", {"addr": "0x401000"})
+            self.assertTrue(boom_res["isError"])
+            boom_body = json.loads(boom_res["content"][0]["text"])
+            self.assertIn("internal db failure", boom_body["error"])
+
+    def test_4000_key_dict_truncation_stays_within_preview_and_envelope_limits(self):
+        rpc, srv = _make_truncated_server()
+
+        wide_payload = {f"key_{i:04d}": f"val_{i}_" + ("x" * 20) for i in range(4000)}
+        giant_key_payload = {
+            f"k_{i:04d}_" + ("y" * 6000): "v" for i in range(4000)
+        }
+
+        @srv.tool
+        def wide_dict() -> dict:
+            """Return a 4,000-key dict."""
+            return wide_payload
+
+        @srv.tool
+        def giant_key_dict() -> dict:
+            """Return a 4,000-key dict with 6 KB keys (forces fallback tier)."""
+            return giant_key_payload
+
+        for tool_name, expected_cached in (
+            ("wide_dict", wide_payload),
+            ("giant_key_dict", giant_key_payload),
+        ):
+            for proto in ("2025-06-18", "2024-11-05"):
+                with self.subTest(tool=tool_name, proto=proto):
+                    srv._protocol_version.data = proto
+                    try:
+                        result = call_rpc(
+                            srv, "tools/call", name=tool_name, arguments={}
+                        )
+                    finally:
+                        delattr(srv._protocol_version, "data")
+
+                    assert_schema(result, CALL_TOOL_RESULT_SCHEMA)
+                    self.assertFalse(result["isError"])
+                    self.assertIn("_meta", result)
+                    meta = result["_meta"]["ida_mcp"]
+                    self.assertTrue(meta["output_truncated"])
+                    self.assertEqual(
+                        rpc.get_cached_output(meta["output_id"]), expected_cached
+                    )
+
+                    envelope_len = len(json.dumps(result))
+                    self.assertLessEqual(envelope_len, rpc.OUTPUT_LIMIT_MAX_CHARS)
+
+                    if proto == "2025-06-18":
+                        preview = result["structuredContent"]
+                        self.assertIsInstance(preview, dict)
+                        self.assertNotIn("_truncated", preview)
+                        self.assertLessEqual(
+                            len(json.dumps(preview)),
+                            rpc.OUTPUT_LIMIT_PREVIEW_MAX_CHARS,
+                        )
+                    else:
+                        preview_text = result["content"][0]["text"]
+                        self.assertLessEqual(
+                            len(preview_text), rpc.OUTPUT_LIMIT_PREVIEW_MAX_CHARS
+                        )
+                        parsed_preview = json.loads(preview_text)
+                        self.assertIsInstance(parsed_preview, dict)
+                        self.assertNotIn("_truncated", parsed_preview)
+
+    def test_search_structs_offset_and_count_pagination(self):
+        with _mocked_ida_env() as stubs:
+            # 150 matching UDTs interleaved with non-matching and non-UDT ordinals
+            ordinals: dict[int, tuple[str, bool, int]] = {}
+            ord_idx = 1
+            for i in range(150):
+                ordinals[ord_idx] = (f"noise_{i}", True, 8)
+                ord_idx += 1
+                if i % 10 == 0:
+                    # Matching name but NOT a UDT (e.g. typedef/enum) — must not consume offset
+                    ordinals[ord_idx] = (f"target_typedef_{i}", False, 4)
+                    ord_idx += 1
+                ordinals[ord_idx] = (f"target_struct_{i:03d}", True, 16 + i)
+                ord_idx += 1
+
+            alloc_count = 0
+
+            class _FakeUdtData:
+                def __init__(self):
+                    self._size = 2
+                    self.is_union = False
+
+                def size(self):
+                    return self._size
+
+            class _FakeTinfo:
+                def __init__(self):
+                    nonlocal alloc_count
+                    alloc_count += 1
+                    self._ord = None
+
+                def get_numbered_type(self, _til, ordinal):
+                    if ordinal in ordinals:
+                        self._ord = ordinal
+                        return True
+                    return False
+
+                def is_udt(self):
+                    return self._ord is not None and ordinals[self._ord][1]
+
+                def get_udt_details(self, udt_data):
+                    udt_data._size = 3
+                    udt_data.is_union = False
+                    return True
+
+                def get_size(self):
+                    return ordinals[self._ord][2]
+
+            stubs["ida_typeinf"].get_idati = lambda: object()
+            stubs["ida_typeinf"].get_ordinal_limit = lambda *_args: len(ordinals) + 1
+            stubs["ida_typeinf"].get_numbered_type_name = (
+                lambda _til, o: ordinals[o][0] if o in ordinals else None
+            )
+            stubs["ida_typeinf"].tinfo_t = _FakeTinfo
+            stubs["ida_typeinf"].udt_type_data_t = _FakeUdtData
+
+            api_types = importlib.import_module("ida_pro_mcp.ida_mcp.api_types")
+
+            # 1. Backward-compatible single-arg call defaults to offset=0, count=100
+            alloc_count = 0
+            default_page = api_types.search_structs.__wrapped__("target_")
+            self.assertEqual(len(default_page), 100)
+            self.assertEqual(default_page[0]["name"], "target_struct_000")
+            self.assertEqual(default_page[-1]["name"], "target_struct_099")
+            # Stopped early without hydrating ordinals 100..149
+            self.assertLess(alloc_count, 120)
+
+            # 2. Explicit offset/count skips non-UDT matches accurately
+            alloc_count = 0
+            mid_page = api_types.search_structs.__wrapped__(
+                "target_", offset=10, count=5
+            )
+            self.assertEqual(
+                [s["name"] for s in mid_page],
+                [f"target_struct_{i:03d}" for i in range(10, 15)],
+            )
+            # Only hydrated up to the 15th UDT + 2 non-UDT matches
+            self.assertLessEqual(alloc_count, 20)
+
+            # 3. Tail page past end returns remaining items
+            tail_page = api_types.search_structs.__wrapped__(
+                "target_", offset=145, count=20
+            )
+            self.assertEqual(
+                [s["name"] for s in tail_page],
+                [f"target_struct_{i:03d}" for i in range(145, 150)],
+            )
+
+            # 4. Negative offset clamps to 0
+            clamped = api_types.search_structs.__wrapped__(
+                "target_", offset=-5, count=3
+            )
+            self.assertEqual(
+                [s["name"] for s in clamped],
+                ["target_struct_000", "target_struct_001", "target_struct_002"],
+            )
 
 
 if __name__ == "__main__":
